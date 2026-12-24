@@ -1146,52 +1146,6 @@ function saneConfigValues(config, defaults) {
 // ── DSH trust fence (issue #14) ─────────────────────────────────────────
 
 /**
- * Read one header from either a Node header record or a Fetch Headers object.
- * @param {object|Headers|undefined} headers - Request headers.
- * @param {string} name - Lowercase header name.
- * @returns {string|undefined} Header value, or undefined when absent.
- */
-function readHeader(headers, name) {
-  if (headers === undefined || headers === null) return undefined
-  if (typeof headers.get === 'function') {
-    const value = headers.get(name)
-    return value === null ? undefined : value
-  }
-  const value = headers[name] !== undefined ? headers[name] : headers[name.toLowerCase()]
-  if (Array.isArray(value)) return typeof value[0] === 'string' ? value[0] : undefined
-  return typeof value === 'string' ? value : undefined
-}
-
-/**
- * Build the request facts DSH >= 0.3 passes to `connection.admit(request)`.
- * Mirrors what webServer's `webserver/authorize` hands Connection: the original
- * headers, method, an absolute URL, the socket (for remote/disconnect facts),
- * and an AbortSignal when one is supplied.
- * @param {object} req - Incoming HTTP request.
- * @returns {object} ConnectionTrustRequest-shaped facts.
- */
-function admissionFacts(req) {
-  const headers = req && req.headers && typeof req.headers === 'object' ? req.headers : {}
-  const host = readHeader(headers, 'host') || 'localhost'
-  const socket = req && req.socket
-  const scheme = socket && socket.encrypted === true ? 'https' : 'http'
-  let url
-  try {
-    url = new URL(req && req.url ? req.url : '/', `${scheme}://${host}`).href
-  } catch {
-    url = `${scheme}://localhost/`
-  }
-  const facts = {
-    method: (req && req.method) || 'GET',
-    headers,
-    socket,
-    url,
-  }
-  if (req && req.signal !== undefined) facts.signal = req.signal
-  return facts
-}
-
-/**
  * Normalize a host rejection value into an HTTP status, or undefined to allow.
  * @param {unknown} value - Status returned by a host admission API.
  * @returns {number|undefined} 4xx/5xx status, or undefined when not rejecting.
@@ -1202,38 +1156,23 @@ function rejectionStatus(value) {
   return 403
 }
 
-/**
- * Translate DSH's PeerAdmission (`{ peer } | { rejection }`) into a status.
- * Also tolerates WebServer's WebAdmission shape (`{ kind: 'allow' | 'deny' }`).
- * An unrecognized or missing answer fails closed with 403.
- * @param {unknown} admission - Answer returned by connection.admit().
- * @returns {number|undefined} Rejection status, or undefined when admitted.
- */
-function rejectionFromAdmission(admission) {
-  if (admission === undefined || admission === null || typeof admission !== 'object') return 403
-  if (Object.prototype.hasOwnProperty.call(admission, 'rejection')) {
-    return rejectionStatus(admission.rejection) ?? 403
-  }
-  if (admission.kind === 'deny') return rejectionStatus(admission.status) ?? 403
-  if (admission.kind === 'allow') return admission.peer === undefined ? 403 : undefined
-  if ('peer' in admission) return admission.peer === undefined ? 403 : undefined
-  return 403
-}
+const TRUST_FENCE_ERROR = 'request rejected by hermes-loop trust fence'
 
 /**
- * Resolve the trust-fence rejection status for one request.
+ * Resolve the trust-fence rejection for one request.
  *
- * On new hosts (DSH >= 0.2.2-rc.2) the route declares `auth: 'required'` and
- * webServer admits the request before the handler runs, passing the Peer as the
- * trailing argument; that host decision is authoritative and must not be
- * re-asked through a reconstructed request (POSTs with Origin were falsely 403).
- * When no Peer is present (old hosts), use the legacy requestRejection(req) API,
- * then the new admit(request) API, in that order. Missing connection/APIs allow;
- * any exception from either API fails closed with 403.
+ * New hosts (DSH >= 0.2.2-rc.2) declare `auth: 'required'`; webServer runs the
+ * full Host/Origin + credential fence before the handler and passes the Peer as
+ * the trailing argument. That decision is authoritative: never re-ask it with a
+ * reconstructed `admit()` call (a manual re-check 403s POSTs carrying Origin).
+ * A present Peer allows. Without a Peer, legacy hosts answer through
+ * requestRejection(req); hosts exposing only admit() already ran the host fence,
+ * so a missing Peer fails closed; neither API allows. Legacy-gate throws fail
+ * closed with 403.
  * @param {object} ctx - Plugin context.
  * @param {object} req - Incoming HTTP request.
  * @param {object} [peer] - Peer passed by webServer after host admission.
- * @returns {number|undefined} Rejection status, or undefined to proceed.
+ * @returns {{ status: number, error: string } | undefined} Rejection, or undefined to proceed.
  */
 function resolveRequestRejection(ctx, req, peer) {
   if (peer !== undefined && peer !== null) return undefined
@@ -1241,19 +1180,20 @@ function resolveRequestRejection(ctx, req, peer) {
   try {
     connection = ctx && ctx.connection
   } catch {
-    return 403
+    return { status: 403, error: TRUST_FENCE_ERROR }
   }
   if (connection === undefined || connection === null) return undefined
   try {
     if (typeof connection.requestRejection === 'function') {
-      return rejectionStatus(connection.requestRejection(req))
+      const status = rejectionStatus(connection.requestRejection(req))
+      return status === undefined ? undefined : { status, error: TRUST_FENCE_ERROR }
     }
     if (typeof connection.admit === 'function') {
-      return rejectionFromAdmission(connection.admit(admissionFacts(req)))
+      return { status: 403, error: 'no admitted peer' }
     }
     return undefined
   } catch {
-    return 403
+    return { status: 403, error: TRUST_FENCE_ERROR }
   }
 }
 
@@ -1276,7 +1216,7 @@ module.exports = {
     parseMemoryEntries, serializeMemoryEntries, scanMemoryEntry, planMemoryChange,
     applyMemoryConclusion, renderMemoryContext, renderReviewMemoryBlock,
     workspaceSlug, workspaceMemoryDir, workspaceCwdHeader, workspaceCwdOf, scopeCwd,
-    admissionFacts, resolveRequestRejection,
+    resolveRequestRejection,
     // Locale surface, exported for the parity tests.
     reviewPrompt, readLocalePreference, languageOf, LOCALE_SETTINGS_NS, DEFAULT_LANGUAGE,
     LANGUAGE_RETRIES, createLanguageResolver, countLabel,
@@ -1287,21 +1227,6 @@ module.exports = {
   apply(ctx, config = {}) {
     const trace = makeTracer()
     trace('armed', { pid: process.pid, config: { ...DEFAULTS, ...config } })
-    // DSH 0.3 的 connection.admit 内部会读嵌套服务 connection.authentication；
-    // 从本插件只声明了 connection 的 ctx 直接调用会触发 Cordis 的
-    // `cannot get property "connection.authentication" without inject`
-    // （dshmarket #1299），异常会被信任栅栏兜成 403。这里动态声明一个同时注入
-    // connection + connection.authentication 的作用域：新宿主两个服务都在时
-    // 启用；旧宿主没有嵌套认证服务，作用域保持冷态，requestRejection 仍走 ctx。
-    let admissionCtx
-    try {
-      if (typeof ctx.inject === 'function' && typeof ctx.connection?.admit === 'function') {
-        ctx.inject(['connection', 'connection.authentication'], (loginCtx) => {
-          admissionCtx = loginCtx
-          return () => { if (admissionCtx === loginCtx) admissionCtx = undefined }
-        })
-      }
-    } catch { /* 老宿主：沿用 ctx 上的 connection */ }
     // ── 0.1.7 settings 接线（对齐 dsh-settings-ui / dsh-webdav-server）──
     // settings 服务不再支持 ctx.settings.register：改为模块顶层导出 volatile
     // Config（宿主自动发现 + 自动生成设置页），读走 describe() 投影，写走
@@ -1332,7 +1257,19 @@ module.exports = {
     }
     refreshLive()
 
-    const effective = () => ({ ...base, ...liveSettings, ...memoryPatch })
+    // settings 文档里未落盘的 volatile 键会以 undefined 出现；直接展开会把 base
+    // 默认值盖成 undefined（turnInterval 变 NaN、cooldownMinutes*60000 变 NaN），
+    // 自动复盘因此永不触发。合并时跳过 undefined 键，只有真实落盘值才参与覆盖。
+    const definedEntries = (value) => {
+      const out = {}
+      if (value && typeof value === 'object') {
+        for (const [key, entry] of Object.entries(value)) {
+          if (entry !== undefined) out[key] = entry
+        }
+      }
+      return out
+    }
+    const effective = () => ({ ...base, ...definedEntries(liveSettings), ...definedEntries(memoryPatch) })
 
     // ── Language state, read from the shared settings document ───────────────
     // Same document and same describe() projection as the plugin's own
@@ -2362,14 +2299,15 @@ module.exports = {
           path: '/hermes-loop/api',
           // DSH >= 0.2.2-rc.2 默认 auth: 'required'：宿主在进入 handler 前已用完整
           // WebAuthRequest 完成 Host/Origin + 凭据准入，并把 Peer 作为末尾参数传入。
-          // 显式声明 required 并信任 peer，不再用重建的请求事实调 admit 二次裁定
-          // （POST 带 Origin 会被误判 403）。旧宿主没有 auth/peer，由 helper 里的
-          // requestRejection 分支兜底；peer 缺失时也保留 admit 回退。
+          // 显式声明 required 并信任 peer；不再用重建的请求事实调 admit 二次裁定
+          // （实测 POST 带 Origin 会被误判 403）。peer 缺失即未过宿主栅栏，直接
+          // fail-closed 403 JSON；旧宿主没有 auth/peer，由 helper 的 requestRejection
+          // 分支兜底；两者都没有则放行。
           auth: 'required',
           handler: async (req, res, peer) => {
-            const rejection = resolveRequestRejection(admissionCtx || ctx, req, peer)
+            const rejection = resolveRequestRejection(ctx, req, peer)
             if (rejection !== undefined) {
-              sendJson(res, rejection, { error: 'request rejected by hermes-loop trust fence' })
+              sendJson(res, rejection.status, { error: rejection.error })
               return
             }
             try {
