@@ -231,7 +231,7 @@ function setupPlugin(config, services) {
   const routes = []
   const ctx = {
     logger: { info: (m) => infos.push(String(m)), warn: (m) => warns.push(String(m)) },
-    // 信任栅栏：默认放行（undefined）；用例可用 services.connection 覆盖为 401/403
+    // 信任栅栏：默认按旧宿主放行（undefined）；用例可覆盖 services.connection
     connection: { requestRejection: () => undefined },
     on: (name, fn) => { handlers.push(fn); return () => {} },
     effect: (fn) => { cleanups.push(fn()) },
@@ -242,7 +242,10 @@ function setupPlugin(config, services) {
   }
   // 宿主面动态注入 webServer（skills-management share-services 同款，已验证可用）
   const calls = ctx.inject ? [...ctx.inject] : []
-  ctx.inject = (deps, cb) => { calls.push(deps); if (deps.includes('webServer')) cb({ webServer: { register: (route) => routes.push(route) } }) }
+  ctx.inject = (deps, cb) => {
+    calls.push(deps)
+    if (deps.includes('webServer')) cb({ webServer: { register: (route) => routes.push(route) } })
+  }
   plugin.apply(ctx, config)
   return {
     fire: (session, event) => { for (const h of handlers) h(session, event) },
@@ -350,22 +353,80 @@ function fakeIdleAgent(text) {
 // ── client API routes (fake webServer) ─────────────────────────────────
 
 function fakeRes() {
-  const res = { statusCode: null, body: null }
-  res.writeHead = (status) => { res.statusCode = status }
+  const res = { statusCode: null, headers: null, body: null }
+  res.writeHead = (status, headers) => {
+    res.statusCode = status
+    res.headers = headers || {}
+  }
   res.end = (b) => { res.body = b }
   return res
 }
 
-test('every route sits behind the connection trust fence', async () => {
-  const services = fakeServices('```json\n{"action":"nothing"}\n```')
-  services.connection = { requestRejection: () => 401 }
-  const t = setupPlugin({ turnInterval: 1, cooldownMinutes: 0, mode: 'log-only' }, services)
-  await new Promise((r) => setTimeout(r, 30))
+async function invokeRoute(t, req, peer) {
   assert.equal(t.routes.length, 1)
-  const req = { method: 'GET', url: '/hermes-loop/api/status', headers: {} }
   const res = fakeRes()
-  t.routes[0].handler(req, res)
-  assert.equal(res.statusCode, 401, 'unauthenticated status read is refused')
+  await t.routes[0].handler(req, res, peer)
+  return res
+}
+
+function assertJsonRejection(res, status, errorPattern = /request rejected by hermes-loop trust fence/) {
+  assert.equal(res.statusCode, status)
+  assert.match(res.headers['content-type'], /^application\/json/)
+  assert.ok(typeof res.body === 'string' && res.body.length > 0, 'rejection must not send an empty body')
+  const body = JSON.parse(res.body)
+  assert.match(body.error, errorPattern)
+  return body
+}
+
+test('webServer route declares required auth and trusts the host-admitted peer without any admit re-check', async () => {
+  const services = fakeServices('```json\n{"action":"nothing"}\n```')
+  services.connection = {
+    requestRejection: () => { throw new Error('legacy gate must not run for a host-admitted peer') },
+    admit: () => { throw new Error('admit must not be re-run in the handler') },
+  }
+  const t = setupPlugin({ turnInterval: 1, cooldownMinutes: 0, mode: 'log-only' }, services)
+  assert.equal(t.routes[0].auth, 'required', 'new hosts perform the full fence before the handler')
+  const res = await invokeRoute(t, { method: 'GET', url: '/hermes-loop/api/status', headers: {} }, { id: 'host-peer' })
+  assert.equal(res.statusCode, 200)
+  const post = await invokeRoute(t, { method: 'POST', url: '/hermes-loop/api/not-a-route', headers: { origin: 'http://127.0.0.1:3080', host: '127.0.0.1:3080' } }, { id: 'host-peer' })
+  assert.equal(post.statusCode, 404, 'a POST with Origin passes the host fence and reaches route dispatch')
+})
+
+test('new host fails closed with 403 JSON when the host fence did not pass a peer', async () => {
+  const services = fakeServices('```json\n{"action":"nothing"}\n```')
+  services.connection = { admit: () => { throw new Error('admit must not be re-run in the handler') } }
+  const t = setupPlugin({ turnInterval: 1, cooldownMinutes: 0, mode: 'log-only' }, services)
+  const res = await invokeRoute(t, { method: 'GET', url: '/hermes-loop/api/status', headers: {} })
+  assertJsonRejection(res, 403, /^no admitted peer$/)
+})
+
+test('legacy requestRejection path still fences with JSON, undefined allows, throws fail closed', async () => {
+  for (const status of [401, 403, 503]) {
+    const services = fakeServices('```json\n{"action":"nothing"}\n```')
+    services.connection = { requestRejection: () => status }
+    const t = setupPlugin({ turnInterval: 1, cooldownMinutes: 0, mode: 'log-only' }, services)
+    const res = await invokeRoute(t, { method: 'GET', url: '/hermes-loop/api/status', headers: {} })
+    assertJsonRejection(res, status)
+  }
+  const services = fakeServices('```json\n{"action":"nothing"}\n```')
+  services.connection = { requestRejection: () => undefined }
+  const t = setupPlugin({ turnInterval: 1, cooldownMinutes: 0, mode: 'log-only' }, services)
+  const allowed = await invokeRoute(t, { method: 'GET', url: '/hermes-loop/api/status', headers: {} })
+  assert.equal(allowed.statusCode, 200)
+  const throwing = fakeServices('```json\n{"action":"nothing"}\n```')
+  throwing.connection = { requestRejection: () => { throw new Error('legacy gate exploded') } }
+  const throwingPlugin = setupPlugin({ turnInterval: 1, cooldownMinutes: 0, mode: 'log-only' }, throwing)
+  assertJsonRejection(await invokeRoute(throwingPlugin, { method: 'GET', url: '/hermes-loop/api/status', headers: {} }), 403)
+})
+
+test('trust fence allows when the connection service is missing or exposes neither fence API', async () => {
+  for (const connection of [undefined, null, {}, { requestRejection: 'not-a-function', admit: 42 }]) {
+    const services = fakeServices('```json\n{"action":"nothing"}\n```')
+    services.connection = connection
+    const t = setupPlugin({ turnInterval: 1, cooldownMinutes: 0, mode: 'log-only' }, services)
+    const res = await invokeRoute(t, { method: 'GET', url: '/hermes-loop/api/status', headers: {} })
+    assert.equal(res.statusCode, 200)
+  }
 })
 
 test('GET /hermes-loop/api/status exposes settings, per-session counters and written skills', async () => {
@@ -562,6 +623,33 @@ test('GET /status reflects live settings from the settings document (0.1.7 descr
   assert.equal(res.statusCode, 200)
   assert.equal(body.settings.mode, 'log-only', 'values from the settings document win over base config')
   assert.equal(body.settings.cooldownMinutes, 7)
+})
+
+test('live settings with undefined volatile keys do not clobber base defaults (issue #14)', async () => {
+  const services = fakeServices('```json\n{"action":"nothing"}\n```')
+  const settings = makeSettingsService({ initial: { mode: 'log-only', turnInterval: undefined, cooldownMinutes: undefined } })
+  const t = setupPlugin({ turnInterval: 5, cooldownMinutes: 9, mode: 'auto' }, { ...services, settings })
+  await new Promise((r) => setTimeout(r, 20))
+  const res = fakeRes()
+  await t.routes[0].handler(makeGet('/hermes-loop/api/status'), res)
+  const body = JSON.parse(res.body)
+  assert.equal(res.statusCode, 200)
+  assert.equal(body.settings.mode, 'log-only', 'defined keys from the settings document still win')
+  assert.equal(body.settings.turnInterval, 5, 'undefined volatile keys must not override the base config')
+  assert.equal(body.settings.cooldownMinutes, 9)
+})
+
+test('undefined volatile settings keep the auto-trigger alive instead of producing NaN gates (issue #14)', async () => {
+  const services = fakeServices('```json\n{"action":"nothing"}\n```')
+  const settings = makeSettingsService({ initial: { turnInterval: undefined, cooldownMinutes: undefined } })
+  const t = setupPlugin({ turnInterval: 1, cooldownMinutes: 0, mode: 'log-only' }, { ...services, settings })
+  const session = { id: 'session-undef', header: {}, deriveMessages: () => [] }
+  t.fire(session, completedTurn)
+  await new Promise((r) => setTimeout(r, 80))
+  assert.ok(
+    t.infos.some((m) => m.includes('→ nothing')),
+    `review must still fire with undefined volatile settings: ${t.infos.join('|')}`,
+  )
 })
 
 test('POST /settings survives a failing settings service via the in-memory fallback', async () => {
