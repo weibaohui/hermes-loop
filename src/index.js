@@ -1143,6 +1143,120 @@ function saneConfigValues(config, defaults) {
   return out
 }
 
+// ── DSH trust fence (issue #14) ─────────────────────────────────────────
+
+/**
+ * Read one header from either a Node header record or a Fetch Headers object.
+ * @param {object|Headers|undefined} headers - Request headers.
+ * @param {string} name - Lowercase header name.
+ * @returns {string|undefined} Header value, or undefined when absent.
+ */
+function readHeader(headers, name) {
+  if (headers === undefined || headers === null) return undefined
+  if (typeof headers.get === 'function') {
+    const value = headers.get(name)
+    return value === null ? undefined : value
+  }
+  const value = headers[name] !== undefined ? headers[name] : headers[name.toLowerCase()]
+  if (Array.isArray(value)) return typeof value[0] === 'string' ? value[0] : undefined
+  return typeof value === 'string' ? value : undefined
+}
+
+/**
+ * Build the request facts DSH >= 0.3 passes to `connection.admit(request)`.
+ * Mirrors what webServer's `webserver/authorize` hands Connection: the original
+ * headers, method, an absolute URL, the socket (for remote/disconnect facts),
+ * and an AbortSignal when one is supplied.
+ * @param {object} req - Incoming HTTP request.
+ * @returns {object} ConnectionTrustRequest-shaped facts.
+ */
+function admissionFacts(req) {
+  const headers = req && req.headers && typeof req.headers === 'object' ? req.headers : {}
+  const host = readHeader(headers, 'host') || 'localhost'
+  const socket = req && req.socket
+  const scheme = socket && socket.encrypted === true ? 'https' : 'http'
+  let url
+  try {
+    url = new URL(req && req.url ? req.url : '/', `${scheme}://${host}`).href
+  } catch {
+    url = `${scheme}://localhost/`
+  }
+  const facts = {
+    method: (req && req.method) || 'GET',
+    headers,
+    socket,
+    url,
+  }
+  if (req && req.signal !== undefined) facts.signal = req.signal
+  return facts
+}
+
+/**
+ * Normalize a host rejection value into an HTTP status, or undefined to allow.
+ * @param {unknown} value - Status returned by a host admission API.
+ * @returns {number|undefined} 4xx/5xx status, or undefined when not rejecting.
+ */
+function rejectionStatus(value) {
+  if (value === undefined || value === null) return undefined
+  if (typeof value === 'number' && Number.isInteger(value) && value >= 400 && value <= 599) return value
+  return 403
+}
+
+/**
+ * Translate DSH's PeerAdmission (`{ peer } | { rejection }`) into a status.
+ * Also tolerates WebServer's WebAdmission shape (`{ kind: 'allow' | 'deny' }`).
+ * An unrecognized or missing answer fails closed with 403.
+ * @param {unknown} admission - Answer returned by connection.admit().
+ * @returns {number|undefined} Rejection status, or undefined when admitted.
+ */
+function rejectionFromAdmission(admission) {
+  if (admission === undefined || admission === null || typeof admission !== 'object') return 403
+  if (Object.prototype.hasOwnProperty.call(admission, 'rejection')) {
+    return rejectionStatus(admission.rejection) ?? 403
+  }
+  if (admission.kind === 'deny') return rejectionStatus(admission.status) ?? 403
+  if (admission.kind === 'allow') return admission.peer === undefined ? 403 : undefined
+  if ('peer' in admission) return admission.peer === undefined ? 403 : undefined
+  return 403
+}
+
+/**
+ * Resolve the trust-fence rejection status for one request.
+ *
+ * On new hosts (DSH >= 0.2.2-rc.2) the route declares `auth: 'required'` and
+ * webServer admits the request before the handler runs, passing the Peer as the
+ * trailing argument; that host decision is authoritative and must not be
+ * re-asked through a reconstructed request (POSTs with Origin were falsely 403).
+ * When no Peer is present (old hosts), use the legacy requestRejection(req) API,
+ * then the new admit(request) API, in that order. Missing connection/APIs allow;
+ * any exception from either API fails closed with 403.
+ * @param {object} ctx - Plugin context.
+ * @param {object} req - Incoming HTTP request.
+ * @param {object} [peer] - Peer passed by webServer after host admission.
+ * @returns {number|undefined} Rejection status, or undefined to proceed.
+ */
+function resolveRequestRejection(ctx, req, peer) {
+  if (peer !== undefined && peer !== null) return undefined
+  let connection
+  try {
+    connection = ctx && ctx.connection
+  } catch {
+    return 403
+  }
+  if (connection === undefined || connection === null) return undefined
+  try {
+    if (typeof connection.requestRejection === 'function') {
+      return rejectionStatus(connection.requestRejection(req))
+    }
+    if (typeof connection.admit === 'function') {
+      return rejectionFromAdmission(connection.admit(admissionFacts(req)))
+    }
+    return undefined
+  } catch {
+    return 403
+  }
+}
+
 // ── Plugin ──────────────────────────────────────────────────────────────
 
 module.exports = {
@@ -1162,6 +1276,7 @@ module.exports = {
     parseMemoryEntries, serializeMemoryEntries, scanMemoryEntry, planMemoryChange,
     applyMemoryConclusion, renderMemoryContext, renderReviewMemoryBlock,
     workspaceSlug, workspaceMemoryDir, workspaceCwdHeader, workspaceCwdOf, scopeCwd,
+    admissionFacts, resolveRequestRejection,
     // Locale surface, exported for the parity tests.
     reviewPrompt, readLocalePreference, languageOf, LOCALE_SETTINGS_NS, DEFAULT_LANGUAGE,
     LANGUAGE_RETRIES, createLanguageResolver, countLabel,
@@ -1172,6 +1287,21 @@ module.exports = {
   apply(ctx, config = {}) {
     const trace = makeTracer()
     trace('armed', { pid: process.pid, config: { ...DEFAULTS, ...config } })
+    // DSH 0.3 的 connection.admit 内部会读嵌套服务 connection.authentication；
+    // 从本插件只声明了 connection 的 ctx 直接调用会触发 Cordis 的
+    // `cannot get property "connection.authentication" without inject`
+    // （dshmarket #1299），异常会被信任栅栏兜成 403。这里动态声明一个同时注入
+    // connection + connection.authentication 的作用域：新宿主两个服务都在时
+    // 启用；旧宿主没有嵌套认证服务，作用域保持冷态，requestRejection 仍走 ctx。
+    let admissionCtx
+    try {
+      if (typeof ctx.inject === 'function' && typeof ctx.connection?.admit === 'function') {
+        ctx.inject(['connection', 'connection.authentication'], (loginCtx) => {
+          admissionCtx = loginCtx
+          return () => { if (admissionCtx === loginCtx) admissionCtx = undefined }
+        })
+      }
+    } catch { /* 老宿主：沿用 ctx 上的 connection */ }
     // ── 0.1.7 settings 接线（对齐 dsh-settings-ui / dsh-webdav-server）──
     // settings 服务不再支持 ctx.settings.register：改为模块顶层导出 volatile
     // Config（宿主自动发现 + 自动生成设置页），读走 describe() 投影，写走
@@ -2230,13 +2360,16 @@ module.exports = {
         ctx.effect(() => webServerCtx.webServer.register({
           kind: 'prefix',
           path: '/hermes-loop/api',
-          handler: async (req, res) => {
-            // 与其它 host 路由一致的信任栅栏：connection 服务的 Host/Origin 检查
-            // 加浏览器认证，防止本机任意网页跨站调用。
-            const rejection = ctx.connection.requestRejection(req)
+          // DSH >= 0.2.2-rc.2 默认 auth: 'required'：宿主在进入 handler 前已用完整
+          // WebAuthRequest 完成 Host/Origin + 凭据准入，并把 Peer 作为末尾参数传入。
+          // 显式声明 required 并信任 peer，不再用重建的请求事实调 admit 二次裁定
+          // （POST 带 Origin 会被误判 403）。旧宿主没有 auth/peer，由 helper 里的
+          // requestRejection 分支兜底；peer 缺失时也保留 admit 回退。
+          auth: 'required',
+          handler: async (req, res, peer) => {
+            const rejection = resolveRequestRejection(admissionCtx || ctx, req, peer)
             if (rejection !== undefined) {
-              res.writeHead(rejection)
-              res.end()
+              sendJson(res, rejection, { error: 'request rejected by hermes-loop trust fence' })
               return
             }
             try {

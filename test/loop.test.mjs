@@ -229,9 +229,10 @@ function setupPlugin(config, services) {
   const infos = []
   const warns = []
   const routes = []
+  let admissionViaScope = false
   const ctx = {
     logger: { info: (m) => infos.push(String(m)), warn: (m) => warns.push(String(m)) },
-    // 信任栅栏：默认放行（undefined）；用例可用 services.connection 覆盖为 401/403
+    // 信任栅栏：默认按旧宿主放行（undefined）；用例可覆盖 services.connection
     connection: { requestRejection: () => undefined },
     on: (name, fn) => { handlers.push(fn); return () => {} },
     effect: (fn) => { cleanups.push(fn()) },
@@ -242,11 +243,25 @@ function setupPlugin(config, services) {
   }
   // 宿主面动态注入 webServer（skills-management share-services 同款，已验证可用）
   const calls = ctx.inject ? [...ctx.inject] : []
-  ctx.inject = (deps, cb) => { calls.push(deps); if (deps.includes('webServer')) cb({ webServer: { register: (route) => routes.push(route) } }) }
+  ctx.inject = (deps, cb) => {
+    calls.push(deps)
+    if (deps.includes('webServer')) cb({ webServer: { register: (route) => routes.push(route) } })
+    // 模拟 DSH >= 0.2.2-rc.2 同时提供 connection.authentication 的作用域；
+    // 仅旧 requestRejection 的宿主不会激活这个嵌套注入。
+    else if (deps.includes('connection.authentication') && typeof ctx.connection?.admit === 'function') {
+      cb({
+        connection: {
+          ...ctx.connection,
+          admit: (...args) => { admissionViaScope = true; return ctx.connection.admit(...args) },
+        },
+      })
+    }
+  }
   plugin.apply(ctx, config)
   return {
     fire: (session, event) => { for (const h of handlers) h(session, event) },
     infos, warns, cleanups, routes,
+    get admissionViaScope() { return admissionViaScope },
   }
 }
 
@@ -350,22 +365,120 @@ function fakeIdleAgent(text) {
 // ── client API routes (fake webServer) ─────────────────────────────────
 
 function fakeRes() {
-  const res = { statusCode: null, body: null }
-  res.writeHead = (status) => { res.statusCode = status }
+  const res = { statusCode: null, headers: null, body: null }
+  res.writeHead = (status, headers) => {
+    res.statusCode = status
+    res.headers = headers || {}
+  }
   res.end = (b) => { res.body = b }
   return res
 }
 
-test('every route sits behind the connection trust fence', async () => {
-  const services = fakeServices('```json\n{"action":"nothing"}\n```')
-  services.connection = { requestRejection: () => 401 }
-  const t = setupPlugin({ turnInterval: 1, cooldownMinutes: 0, mode: 'log-only' }, services)
-  await new Promise((r) => setTimeout(r, 30))
+async function invokeRoute(t, req, peer) {
   assert.equal(t.routes.length, 1)
-  const req = { method: 'GET', url: '/hermes-loop/api/status', headers: {} }
   const res = fakeRes()
-  t.routes[0].handler(req, res)
-  assert.equal(res.statusCode, 401, 'unauthenticated status read is refused')
+  await t.routes[0].handler(req, res, peer)
+  return res
+}
+
+function assertJsonRejection(res, status) {
+  assert.equal(res.statusCode, status)
+  assert.match(res.headers['content-type'], /^application\/json/)
+  assert.ok(typeof res.body === 'string' && res.body.length > 0, 'rejection must not send an empty body')
+  const body = JSON.parse(res.body)
+  assert.match(body.error, /request rejected by hermes-loop trust fence/)
+  return body
+}
+
+test('webServer route declares required auth and trusts the host-admitted peer without double-fencing', async () => {
+  const services = fakeServices('```json\n{"action":"nothing"}\n```')
+  let rechecks = 0
+  services.connection = {
+    requestRejection: () => { rechecks += 1; return 401 },
+    admit: () => { rechecks += 1; return { rejection: 403 } },
+  }
+  const t = setupPlugin({ turnInterval: 1, cooldownMinutes: 0, mode: 'log-only' }, services)
+  assert.equal(t.routes[0].auth, 'required', 'new hosts perform the full fence before the handler')
+  const res = await invokeRoute(t, { method: 'GET', url: '/hermes-loop/api/status', headers: {} }, { id: 'host-peer' })
+  assert.equal(res.statusCode, 200)
+  assert.equal(rechecks, 0, 'a host-admitted peer must not be re-admitted in the handler')
+})
+
+test('new host admit({ peer }) allows the request and receives the DSH 0.3 request shape', async () => {
+  const services = fakeServices('```json\n{"action":"nothing"}\n```')
+  let seen
+  services.connection = { admit: (facts) => { seen = facts; return { peer: { id: 'peer-1' } } } }
+  const t = setupPlugin({ turnInterval: 1, cooldownMinutes: 0, mode: 'log-only' }, services)
+  const headers = {
+    host: '127.0.0.1:3080',
+    origin: 'http://127.0.0.1:3080',
+    cookie: 'dsh-session=token',
+  }
+  const socket = { encrypted: false, remoteAddress: '127.0.0.1' }
+  const res = await invokeRoute(t, { method: 'POST', url: '/hermes-loop/api/not-a-route', headers, socket })
+  assert.equal(res.statusCode, 404, 'admitted request reaches route dispatch (and falls through to 404)')
+  assert.equal(t.admissionViaScope, true, 'admit must run through the connection.authentication inject scope')
+  assert.equal(seen.method, 'POST')
+  assert.equal(seen.headers, headers)
+  assert.equal(seen.socket, socket)
+  assert.equal(seen.url, 'http://127.0.0.1:3080/hermes-loop/api/not-a-route')
+  const secure = await invokeRoute(t, {
+    method: 'GET',
+    url: '/hermes-loop/api/status',
+    headers: { host: 'localhost:3443' },
+    socket: { encrypted: true },
+  })
+  assert.equal(secure.statusCode, 200)
+  assert.equal(seen.url, 'https://localhost:3443/hermes-loop/api/status')
+})
+
+test('new host admit rejection touches every 401/403/503 branch with a JSON error body', async () => {
+  for (const status of [401, 403, 503]) {
+    const services = fakeServices('```json\n{"action":"nothing"}\n```')
+    services.connection = { admit: () => ({ rejection: status }) }
+    const t = setupPlugin({ turnInterval: 1, cooldownMinutes: 0, mode: 'log-only' }, services)
+    const res = await invokeRoute(t, { method: 'GET', url: '/hermes-loop/api/status', headers: {} })
+    assertJsonRejection(res, status)
+  }
+})
+
+test('old host requestRejection rejection sends JSON instead of an empty body, and undefined allows', async () => {
+  for (const status of [401, 403, 503]) {
+    const services = fakeServices('```json\n{"action":"nothing"}\n```')
+    services.connection = { requestRejection: () => status }
+    const t = setupPlugin({ turnInterval: 1, cooldownMinutes: 0, mode: 'log-only' }, services)
+    const res = await invokeRoute(t, { method: 'GET', url: '/hermes-loop/api/status', headers: {} })
+    assertJsonRejection(res, status)
+  }
+  const services = fakeServices('```json\n{"action":"nothing"}\n```')
+  services.connection = { requestRejection: () => undefined }
+  const t = setupPlugin({ turnInterval: 1, cooldownMinutes: 0, mode: 'log-only' }, services)
+  const allowed = await invokeRoute(t, { method: 'GET', url: '/hermes-loop/api/status', headers: {} })
+  assert.equal(allowed.statusCode, 200)
+  assert.equal(t.admissionViaScope, false, 'old hosts without the nested auth service stay on ctx.connection')
+})
+
+test('trust fence fails closed with 403 JSON when requestRejection or admit throws', async () => {
+  for (const connection of [
+    { requestRejection: () => { throw new Error('legacy gate exploded') } },
+    { admit: () => { throw new Error('admit exploded') } },
+  ]) {
+    const services = fakeServices('```json\n{"action":"nothing"}\n```')
+    services.connection = connection
+    const t = setupPlugin({ turnInterval: 1, cooldownMinutes: 0, mode: 'log-only' }, services)
+    const res = await invokeRoute(t, { method: 'GET', url: '/hermes-loop/api/status', headers: {} })
+    assertJsonRejection(res, 403)
+  }
+})
+
+test('trust fence allows when the connection service is missing or exposes no admission API', async () => {
+  for (const connection of [undefined, null, {}, { requestRejection: 'not-a-function', admit: 42 }]) {
+    const services = fakeServices('```json\n{"action":"nothing"}\n```')
+    services.connection = connection
+    const t = setupPlugin({ turnInterval: 1, cooldownMinutes: 0, mode: 'log-only' }, services)
+    const res = await invokeRoute(t, { method: 'GET', url: '/hermes-loop/api/status', headers: {} })
+    assert.equal(res.statusCode, 200)
+  }
 })
 
 test('GET /hermes-loop/api/status exposes settings, per-session counters and written skills', async () => {
