@@ -21,7 +21,7 @@
 | 前台优先、review 可中断 | `agents.create({ signal: AbortSignal })`；新 turn/start 到来时 abort 旧 review | ✅ 对等 |
 | `skill_manage` 写入 + read-before-write 守卫 | 插件代码直接写 skill 目录 + 自研守卫（见 §6） | ✅ 对等 |
 | skill 写入即对后续会话可见 | skill-filesystem 的 chokidar watcher（~200ms 稳定阈值）自动 invalidate registry，下一个 pre-step 重新 snapshot，digest 变化即发布新目录消息 | ✅ 对等，**无需跨插件 invalidate**（实证：skill-filesystem/src/index.ts:528-588） |
-| MEMORY.md/USER.md | `~/.dsh/memory/{MEMORY,USER}.md` 双库 + `systemPrompt.context()` 快照注入（v0.5，设计见 §12） | ✅ v0.5 |
+| MEMORY.md/USER.md | `~/.dsh/memory/{MEMORY,USER}.md` 双库 + 每会话首条 `agent/pre-step` 一次性注入（v0.3.3 起从 `systemPrompt.context()` 迁出，设计见 §12.2） | ✅ v0.5 |
 | Curator 定时维护 | `ctx.effect` + setInterval（scheduled-items 模式） | ✅ v3 |
 | write_approval 审批 | pending 目录（已实现；**审批 UI 经评审决定不做**——Hermes 侧也只有 CLI 斜杠命令没有 GUI，dsh 侧 pending JSON 可直接手批） | ✅ 宿主侧 v0.1 / UI 取消 |
 
@@ -74,7 +74,7 @@ skill writer                                   memory writer（§12，同队列�
       │  mode=log-only → 仅 ctx.logger.info 输出结论，不落盘
       ▼
 可见性：skill 走 chokidar watcher 自动 invalidate（~200ms）→ 下一会话 pre-step 可见；
-        memory 走 systemPrompt.context() 会话首冻结快照——写入/手改下个会话生效（§12.2）
+        memory 走每会话首条 agent/pre-step 一次性 user 消息（会话首冻结）——写入/手改下个会话生效（§12.2）
 ```
 
 **与 Hermes 的关键差异（有意为之）**：
@@ -344,6 +344,8 @@ review-start 审计事件带 `signal` 字段；status 快照的 `signals` 节聚
 "流程 → skill"的分界不变，memory 只接事实与画像。目录尊重 `DSH_HOME`（复用 dshHome()，与 skills/pending 同一套根解析）；条目以 `§ ` 前缀行分隔（Hermes 同款，人可直接读改）。
 
 ### 12.2 注入通道：systemPrompt.context() + 会话首冻结（本设计的核心决定）
+
+> **2026-12-24 实施更新（0.3.3，#13）**：DSH 的 runtime-context 快照在任一分区变化时会整份重发，把记忆注册成 `systemPrompt.context()` 会让 `hermes:memory` 随每份快照重复携带（真实 3 轮会话重复 30–35K 字符）。当前实现已改为**每会话在首条 `agent/pre-step` 追加一条 `source.kind = 'hermes-loop:memory'` 的独立 user 消息**，不再注册 `hermes:memory` context 分区；会话首冻结、`memoryEnabled`/`userProfileEnabled`、语言与工作区层语义均保持不变。下方 2026-09-01 的 context 方案保留为历史决策记录。
 
 **通道选 context()（动态运行时上下文）而非 section()，缓存理由是硬的**：section 的 text 渲染进 system prompt——那是每个请求的前缀，任何变更都会打爆整个会话的 prefix cache，所以 system prompt 必须恒定；context 快照则是**追加式消息**（RuntimeContextProjection 以 `user/message`、source.kind=plugin 并入当步消息，agent-loop lib index.js:63-80），位置一旦落定不再移动，追加不伤已缓存前缀。实证：assemble 在每个模型步 preStep 执行（dsh-agent-loop/lib/index.js:492-505），section/context 的 text 均可为函数逐步求值（dsh-system-prompt/lib/index.js:271、278）。
 

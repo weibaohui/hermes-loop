@@ -678,11 +678,11 @@ test('the loop-aware section provider renders the chosen language', () => {
   assert.equal(zh.text({ scope: {} }), I.LOOP_AWARE_TEXT.zh.join('\n'), 'an unfrozen scope falls back in zh too')
 })
 
-test('the section and the frozen snapshot agree within one session', () => {
+test('the section and the frozen memory message agree within one session', async () => {
   // The scope branch above only covers the fallback. Here the session actually
-  // freezes: the memory context renders first, then the section is asked for the
-  // same scope after the language changed. Both must keep the session's language,
-  // otherwise one session carries two languages.
+  // freezes: the first pre-step injects memory and pins the language, then the
+  // section is asked for the same agent after the language changed. Both must
+  // keep the session's language, otherwise one session carries two languages.
   //
   // renderMemoryContext returns '' when every store has zero entries, so the zh
   // heading asserted below only appears if MEMORY.md holds at least one entry.
@@ -696,35 +696,59 @@ test('the section and the frozen snapshot agree within one session', () => {
     writeFileSync(join(home, 'memory', 'MEMORY.md'), '§ i18n fixture entry\n')
     let preference = 'zh'
     let update = null
-    const sections = [], contexts = []
+    const sections = []
+    const preSteps = []
+    const eventHandlers = []
     const ctx = {
       logger: { info() {}, warn() {}, error() {} },
       settings: { describe: () => [{ ns: 'locale', value: { preference } }] },
       systemPrompt: {
         section: (x) => { sections.push(x); return () => {} },
-        context: (x) => { contexts.push(x); return () => {} },
+        context: () => { throw new Error('memory must not register a runtime-context provider') },
       },
       effect: (fn) => fn(),
-      on: (ev, h) => { if (ev === 'settings/document-updated') update = h; return () => {} },
+      on: (ev, h) => {
+        if (ev === 'settings/document-updated') update = h
+        if (ev === 'agent/pre-step') preSteps.push(h)
+        if (ev === 'session/event') eventHandlers.push(h)
+        return () => {}
+      },
       get: () => undefined,
     }
     ctx.plugin = plugin
     plugin.apply(ctx)
     const section = sections.find((x) => x.name === 'hermes:loop-aware')
-    const memory = contexts.find((x) => x.name === 'hermes:memory')
-    const scope = {}
+    const runPreStep = async (agent) => {
+      const claimed = [{ id: 'claim', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }]
+      const payload = { agent, messages: claimed, turn: 1, step: 1, signal: new AbortController().signal }
+      const dispatch = (index) => index < preSteps.length
+        ? preSteps[index](payload, () => dispatch(index + 1))
+        : Promise.resolve({ kind: 'enter', messages: claimed })
+      return dispatch(0)
+    }
+    const commit = (session, decision) => {
+      for (const message of decision.messages) {
+        for (const handler of eventHandlers) handler(session, { type: 'user/message', data: message })
+      }
+    }
+    const memoryOf = (decision) => decision.messages.find((message) => message.source && message.source.kind === 'hermes-loop:memory')
 
-    assert.match(memory.text({ scope }), /^# 长期记忆/, 'the session snapshot starts in zh')
+    const agent = { session: { id: 'i18n-A', header: {}, snapshotEvents: () => [] } }
+    const first = await runPreStep(agent)
+    assert.match(memoryOf(first).content[0].text, /^# 长期记忆/, 'the session memory message starts in zh')
+    commit(agent.session, first)
     preference = 'en'
     update('locale')
-    assert.equal(section.text({ scope }), I.LOOP_AWARE_TEXT.zh.join('\n'),
+    assert.equal(section.text({ scope: agent }), I.LOOP_AWARE_TEXT.zh.join('\n'),
       'the section keeps the language the session froze')
-    assert.match(memory.text({ scope }), /^# 长期记忆/, 'the frozen snapshot is unchanged')
+    const second = await runPreStep(agent)
+    assert.equal(memoryOf(second), undefined, 'the session does not inject memory again')
 
     // A new session picks up the new language on both surfaces.
-    const fresh = {}
-    assert.equal(section.text({ scope: fresh }), I.LOOP_AWARE_TEXT.en.join('\n'))
-    assert.match(memory.text({ scope: fresh }), /^# Long-term memory/)
+    const freshAgent = { session: { id: 'i18n-B', header: {}, snapshotEvents: () => [] } }
+    const fresh = await runPreStep(freshAgent)
+    assert.equal(section.text({ scope: freshAgent }), I.LOOP_AWARE_TEXT.en.join('\n'))
+    assert.match(memoryOf(fresh).content[0].text, /^# Long-term memory/)
   } finally {
     if (oldHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = oldHome

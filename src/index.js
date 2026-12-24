@@ -9,7 +9,7 @@
  * returns a fenced-JSON conclusion {action: nothing|create|patch, ...} with
  * an optional on-demand `memory` sub-conclusion, and this plugin (never the
  * agent) writes the skill / memory entries to disk. Memory is injected back
- * through `systemPrompt.context()` — the delta-projected runtime snapshot.
+ * once per session as a pre-step user message.
  *
  * Design doc: hermes-loop/docs/design-dsh.md (v2.1, memory §12). v0.1 scope:
  * auto/log-only modes end-to-end, global skill dir only, approval stages a
@@ -42,6 +42,7 @@ let schemaRequireError = null
 let Schema = loadSchemastery()
 
 const KEbab_NAME_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
+const RESERVED_SKILL_NAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i
 const DESCRIPTION_MAX = 500
 
 // ── Locale-aware copy ─────────────────────────────────────────────────────
@@ -155,7 +156,7 @@ const MEMORY_STORES = ['memory', 'user']
 const MEMORY_INVISIBLE_RE = /[\u200B-\u200F\u202A-\u202E\u2060-\u2064\uFEFF]/
 const MEMORY_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/
 // 凭据样式：条目里出现即拒绝（语义级判断仍交给 review prompt 的负面清单）
-const MEMORY_CREDENTIAL_RE = /(sk-[A-Za-z0-9_-]{16,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:password|passwd|api[_-]?key|apikey|secret|token)\b\s*[=:]\s*\S+)/i
+const MEMORY_CREDENTIAL_RE = /(sk-[A-Za-z0-9_-]{16,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+|\bbearer\s+[A-Za-z0-9_.-]{16,}|\b(?:password|passwd|api[_-]?key|apikey|secret|token)\b\s*[=:]\s*\S+|(?:密码|口令|密钥|秘钥|令牌)\s*(?:是|为|:|：|＝|=|\s)\s*\S{4,})/i
 
 // 纠正词默认表（v0.5 起含持久化意图词「记住,记忆」：命中即提前复盘，复盘读转写后
 // 通常把用户要求记住的内容写入记忆库。「总结」刻意不收——太常用，会显著抬升复盘频率）。
@@ -512,6 +513,12 @@ function mergeFrontmatter(existingContent, name, description, newBody) {
  */
 async function applyConclusion(conclusion, { globalDir, now = new Date().toISOString() } = {}) {
   if (conclusion.action === 'nothing') return { result: 'nothing' }
+  if (typeof conclusion.skill !== 'string' || !KEbab_NAME_RE.test(conclusion.skill)) {
+    return { result: 'invalid-name', detail: `skill name '${String(conclusion.skill)}' is not kebab-case` }
+  }
+  if (RESERVED_SKILL_NAME_RE.test(conclusion.skill)) {
+    return { result: 'reserved-name', detail: `skill name '${conclusion.skill}' is a reserved device name` }
+  }
   const targetDir = join(globalDir, conclusion.skill)
   const targetFile = join(targetDir, 'SKILL.md')
 
@@ -1129,13 +1136,21 @@ function renderReviewMemoryBlock(stores, lang) {
 }
 
 
-// 0.1.7 宿主 resolveConfig 会把 apply-config 里的 volatile 字段物化成 {}（实测）：
-// {} 会盖掉 DEFAULTS，导致 describe 就绪前/降级路径下拿到毒化值。这里只保留
-// 类型与默认值一致的标量/数组；真实持久化值走 describe 投影（liveSettings）。
+// DSH 0.2+ 的 Cordis 把 volatile Config 字段解析成 Volatile<T> 引用（.get() 读值），
+// 直接 JSON/类型检查会看到 {}；旧版 0.1.7 则会物化成 {}。两种形状都在这里归一化：
+// 引用取真实值，占位对象丢弃，只保留类型与默认值一致的标量/数组。
+function unwrapConfigValue(value) {
+  if (value !== null && typeof value === 'object' && !Array.isArray(value) && typeof value.get === 'function') {
+    try { return value.get() } catch { return undefined }
+  }
+  return value
+}
+
 function saneConfigValues(config, defaults) {
   const out = {}
+  if (config === null || typeof config !== 'object') return out
   for (const key of Object.keys(defaults)) {
-    const v = (config || {})[key]
+    const v = unwrapConfigValue(config[key])
     if (v === undefined || v === null) continue
     if (Array.isArray(defaults[key])) { if (Array.isArray(v)) out[key] = v; continue }
     if (typeof v === typeof defaults[key]) out[key] = v
@@ -1211,7 +1226,7 @@ module.exports = {
     extractFencedJson, parseConclusion, parseMemoryConclusion, sha256, buildSkillMd, mergeFrontmatter, applyConclusion,
     descriptionOf, stripFrontmatter, atomicWrite, DEFAULTS, dshHome, globalSkillsDir, pendingDir,
     setModelInvocation, curatorTransitions, parseCorrectionWords, matchCorrectionWord, sanitizeSettingsPatch,
-    settingsSchema, Config,
+    saneConfigValues, settingsSchema, Config,
     memoryDir, memoryStoreFile, memoryStoreEnabled, memoryStoreLimit, normalizeEntry,
     parseMemoryEntries, serializeMemoryEntries, scanMemoryEntry, planMemoryChange,
     applyMemoryConclusion, renderMemoryContext, renderReviewMemoryBlock,
@@ -1226,7 +1241,6 @@ module.exports = {
 
   apply(ctx, config = {}) {
     const trace = makeTracer()
-    trace('armed', { pid: process.pid, config: { ...DEFAULTS, ...config } })
     // ── 0.1.7 settings 接线（对齐 dsh-settings-ui / dsh-webdav-server）──
     // settings 服务不再支持 ctx.settings.register：改为模块顶层导出 volatile
     // Config（宿主自动发现 + 自动生成设置页），读走 describe() 投影，写走
@@ -1234,6 +1248,7 @@ module.exports = {
     // 写回失败时退回进程内兜底（仅本次运行有效）。
     const SETTINGS_NS = 'hermes-loop'
     const base = { ...DEFAULTS, ...saneConfigValues(config, DEFAULTS) }
+    trace('armed', { pid: process.pid, config: base })
     let liveSettings = {} // settings 文档实时值（document-updated 事件驱动刷新）
     let memoryPatch = {} // 进程内兜底：写回缺席/失败时保本次运行一致
 
@@ -1257,19 +1272,16 @@ module.exports = {
     }
     refreshLive()
 
-    // settings 文档里未落盘的 volatile 键会以 undefined 出现；直接展开会把 base
-    // 默认值盖成 undefined（turnInterval 变 NaN、cooldownMinutes*60000 变 NaN），
-    // 自动复盘因此永不触发。合并时跳过 undefined 键，只有真实落盘值才参与覆盖。
-    const definedEntries = (value) => {
-      const out = {}
-      if (value && typeof value === 'object') {
-        for (const [key, entry] of Object.entries(value)) {
-          if (entry !== undefined) out[key] = entry
-        }
-      }
-      return out
-    }
-    const effective = () => ({ ...base, ...definedEntries(liveSettings), ...definedEntries(memoryPatch) })
+    // 配置引用实时读值；settings 文档里未落盘的 volatile 键会以 undefined 出现，
+    // 直接展开会把默认值盖成 undefined（turnInterval 变 NaN、cooldownMinutes*60000
+    // 变 NaN），自动复盘因此永不触发。saneConfigValues 只接受有效值，既过滤
+    // undefined/{} 占位，也把 DSH volatile 引用解成真实值。
+    const effective = () => ({
+      ...DEFAULTS,
+      ...saneConfigValues(config, DEFAULTS),
+      ...saneConfigValues(liveSettings, DEFAULTS),
+      ...saneConfigValues(memoryPatch, DEFAULTS),
+    })
 
     // ── Language state, read from the shared settings document ───────────────
     // Same document and same describe() projection as the plugin's own
@@ -1334,62 +1346,102 @@ module.exports = {
       }
     }
 
-    // ── Memory 注入通道（design §12.2，v0.5；会话首冻结，2026-09-01 用户拍板）──
-    // 通道仍选 context()（动态运行时上下文）而非 section()，缓存理由变得更硬：
-    // section 的 text 在 system prompt 里——那是请求前缀，任何变更都打爆整个会话的
-    // prefix cache；context 快照是追加式消息，位置一旦落定不再移动，追加不伤已缓存前缀。
-    // 语义对齐 Hermes：**会话首冻结**——scope 即 agent 对象，第一次 assemble 读盘渲染后
-    // 冻结进 WeakMap（随 agent 回收自动清理），会话内恒定、恰一条会话首快照消息；
-    // 复盘写入/手改文件对当前会话不可见，下个会话生效。
-    if (ctx.systemPrompt && typeof ctx.systemPrompt.context === 'function') {
-      const memoryFreeze = new WeakMap() // scope(agent) → 会话首快照文本（可为 ''）
-      const memoryWarn = { at: 0 }
-      const renderMemorySafe = (lang, cwd) => {
+    // ── Memory 注入通道（design §12.2；会话首一次性注入）──
+    // DSH 的 runtime-context 快照是整份 sections 的投影：任一分区（如 timeline）变化
+    // 就追加一份包含全部 sections 的新快照。把记忆注册成 context() 会让它跟着每次
+    // 动态快照重发 3–5KB。这里改为每会话在第一条 agent/pre-step 追加一条独立 user
+    // 消息（source.kind = 'hermes-loop:memory'），后续快照更替不再携带它。
+    // 会话首冻结语义不变：只在首次 pre-step 读盘；已有旧版 runtime-context 的
+    // hermes:memory 分区或本插件记忆消息时不再重复注入。
+    const memoryWarn = { at: 0 }
+    const renderMemorySafe = (lang, cwd) => {
+      try {
+        const eff = effective()
+        // 工作区层（§13）：常开，cwd 已知 + memory 库开即读 workspaces/<slug>/MEMORY.md；
+        // 读盘故障按空库渲染（单层故障不扩散，与全局库同款容错）
+        let workspace
+        if (cwd !== undefined && eff.memoryEnabled !== false) {
+          let raw = ''
+          try {
+            const dir = workspaceMemoryDir(cwd)
+            if (dir !== undefined) raw = fs.readFileSync(join(dir, 'MEMORY.md'), 'utf8')
+          } catch { raw = '' }
+          workspace = { label: cwd, raw }
+        }
+        return renderMemoryContext(eff, (store) => {
+          try { return fs.readFileSync(memoryStoreFile(store), 'utf8') } catch { return '' }
+        }, lang, workspace)
+      } catch (e) {
+        // 读盘/渲染故障：本会话以空快照起步（宁可空不可错），限频告警防刷日志
+        const nowMs = Date.now()
+        if (nowMs - memoryWarn.at > 60_000) {
+          memoryWarn.at = nowMs
+          ctx.logger.warn(`hermes-loop: memory render failed, serving empty snapshot: ${e && e.message}`)
+        }
+        return ''
+      }
+    }
+    if (ctx.on && typeof ctx.on === 'function') {
+      const MEMORY_MESSAGE_KIND = 'hermes-loop:memory'
+      const isMemorySnapshot = (source) => {
+        if (source === null || typeof source !== 'object') return false
+        if (source.kind === MEMORY_MESSAGE_KIND) return true
+        if (source.kind !== 'runtime-context' || !Array.isArray(source.sections)) return false
+        return source.sections.some((section) => section && section.name === 'hermes:memory' && typeof section.text === 'string' && section.text.length > 0)
+      }
+      const sessionHasMemory = (session) => {
+        const events = typeof session.snapshotEvents === 'function'
+          ? (session.snapshotEvents() || [])
+          : (Array.isArray(session.events) ? session.events : [])
+        return events.some((event) => event && event.type === 'user/message' && event.data && isMemorySnapshot(event.data.source))
+      }
+      const memoryDone = new WeakSet() // 已有记忆注入（含旧版 runtime-context）的会话
+      ctx.effect(() => ctx.on('session/event', (session, event) => {
         try {
-          const eff = effective()
-          // 工作区层（§13）：常开，cwd 已知 + memory 库开即读 workspaces/<slug>/MEMORY.md；
-          // 读盘故障按空库渲染（单层故障不扩散，与全局库同款容错）
-          let workspace
-          if (cwd !== undefined && eff.memoryEnabled !== false) {
-            let raw = ''
-            try {
-              const dir = workspaceMemoryDir(cwd)
-              if (dir !== undefined) raw = fs.readFileSync(join(dir, 'MEMORY.md'), 'utf8')
-            } catch { raw = '' }
-            workspace = { label: cwd, raw }
+          if (event && event.type === 'user/message' && event.data && isMemorySnapshot(event.data.source)) memoryDone.add(session)
+        } catch {}
+      }), 'hermes-loop: memory message tracking')
+      ctx.effect(() => ctx.on('agent/pre-step', async (payload, next) => {
+        const decision = await next()
+        try {
+          if (!decision || decision.kind !== 'enter' || !Array.isArray(decision.messages) || decision.messages.length === 0) return decision
+          if (payload && payload.signal && payload.signal.aborted) return decision
+          const agent = payload && payload.agent
+          const session = agent && agent.session
+          if (!session || memoryDone.has(session)) return decision
+          if (sessionHasMemory(session)) {
+            memoryDone.add(session)
+            if (agent && typeof agent === 'object') memoryLang.set(agent, language())
+            return decision
           }
-          return renderMemoryContext(eff, (store) => {
-            try { return fs.readFileSync(memoryStoreFile(store), 'utf8') } catch { return '' }
-          }, lang, workspace)
+          const lang = language()
+          if (agent && typeof agent === 'object') memoryLang.set(agent, lang)
+          const cwd = scopeCwd(agent)
+          const text = renderMemorySafe(lang, cwd)
+          if (!text) {
+            memoryDone.add(session)
+            return decision
+          }
+          const message = {
+            id: randomUUID(),
+            role: 'user',
+            source: { kind: MEMORY_MESSAGE_KIND },
+            content: [{
+              type: 'text',
+              text: text.replace(/<\/system-reminder\s*>/gi, (tag) => `<\\${tag.slice(1)}`),
+            }],
+          }
+          return { ...decision, messages: [...decision.messages, message] }
         } catch (e) {
-          // 读盘/渲染故障：本会话以空快照起步（宁可空不可错），限频告警防刷日志
           const nowMs = Date.now()
           if (nowMs - memoryWarn.at > 60_000) {
             memoryWarn.at = nowMs
-            ctx.logger.warn(`hermes-loop: memory context render failed, serving empty snapshot: ${e && e.message}`)
+            ctx.logger.warn(`hermes-loop: memory pre-step injection failed: ${e && e.message}`)
           }
-          return ''
+          return decision
         }
-      }
-      ctx.effect(() => ctx.systemPrompt.context({
-        name: 'hermes:memory', // 同层同名抛错——本插件唯一的 context 名
-        order: 40,
-        text: (asmCtx) => {
-          const scope = asmCtx && typeof asmCtx === 'object' ? asmCtx.scope : undefined
-          if (scope && typeof scope === 'object') {
-            if (memoryFreeze.has(scope)) return memoryFreeze.get(scope)
-            const lang = language()
-            memoryLang.set(scope, lang)
-            // §13：cwd 在冻结这一刻取定（scope 即 agent，session.header.cwd 是会话
-            // 创建时的元数据）——冻结语义不变，只是快照内容多了工作区层
-            const text = renderMemorySafe(lang, scopeCwd(scope))
-            memoryFreeze.set(scope, text)
-            return text
-          }
-          return renderMemorySafe(language()) // 无 scope（非常规调用/测试）：现算，不冻结；无 cwd 也就没有工作区层
-        },
-      }), 'hermes-loop: memory context')
-      ctx.logger.info && ctx.logger.info('hermes-loop: memory context registered (~/.dsh/memory/{MEMORY,USER}.md + workspaces/<slug>/MEMORY.md, frozen per session)')
+      }), 'hermes-loop: memory pre-step')
+      ctx.logger.info && ctx.logger.info('hermes-loop: memory message registered (once per session at pre-step)')
     }
 
     // ── Trigger state ──
