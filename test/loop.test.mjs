@@ -18,6 +18,7 @@ const plugin = require('../src/index.js')
 const {
   reasonKind, contentToText, renderTranscript, rankSuspects, parseConclusion,
   sha256, buildSkillMd, mergeFrontmatter, applyConclusion, descriptionOf, stripFrontmatter, DEFAULTS,
+  saneConfigValues, Config,
 } = plugin.__internals
 
 // ── reasonKind ──────────────────────────────────────────────────────────
@@ -207,6 +208,43 @@ test('applyConclusion: patch passes CAS when unchanged, fails when file drifted'
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
 
+test('issue #12: applyConclusion rejects traversal and reserved device names before writing', async () => {
+  const parent = await mkdtemp(join(tmpdir(), 'hermes-loop-guard-'))
+  const dir = join(parent, 'skills')
+  await mkdir(dir, { recursive: true })
+  try {
+    for (const [skill, expected] of [
+      ['../escaped-skill', 'invalid-name'],
+      ['Bad Name', 'invalid-name'],
+      ['name_with_underscore', 'invalid-name'],
+      ['con', 'reserved-name'],
+      ['com1', 'reserved-name'],
+      ['lpt9', 'reserved-name'],
+      ['nul', 'reserved-name'],
+      ['aux', 'reserved-name'],
+      ['prn', 'reserved-name'],
+      ['CON', 'invalid-name'],
+    ]) {
+      const out = await applyConclusion(
+        { action: 'create', skill, description: 'd', body: 'b' },
+        { globalDir: dir })
+      assert.equal(out.result, expected, `skill ${JSON.stringify(skill)}`)
+    }
+    assert.deepEqual(await readdir(parent), ['skills'], 'no path escaped globalDir and no reserved directory was created')
+    assert.deepEqual(await readdir(dir), [], 'no guarded skill directory was created')
+
+    const patchOut = await applyConclusion(
+      { action: 'patch', skill: '../escaped-skill', body: 'b', baseHash: 'h' },
+      { globalDir: dir })
+    assert.equal(patchOut.result, 'invalid-name', 'patch path is guarded too')
+
+    const good = await applyConclusion(
+      { action: 'create', skill: 'safe-skill', description: 'd', body: 'b' },
+      { globalDir: dir })
+    assert.equal(good.result, 'created', 'valid skill creation is unaffected')
+  } finally { await rm(parent, { recursive: true, force: true }) }
+})
+
 // ── end-to-end through apply(): fake services drive a full review ───────
 
 function fakeServices(conclusionText) {
@@ -228,7 +266,7 @@ function fakeServices(conclusionText) {
 }
 
 function setupPlugin(config, services) {
-  const handlers = []
+  const handlers = new Map()
   const cleanups = []
   const infos = []
   const warns = []
@@ -237,7 +275,12 @@ function setupPlugin(config, services) {
     logger: { info: (m) => infos.push(String(m)), warn: (m) => warns.push(String(m)) },
     // 信任栅栏：默认按旧宿主放行（undefined）；用例可覆盖 services.connection
     connection: { requestRejection: () => undefined },
-    on: (name, fn) => { handlers.push(fn); return () => {} },
+    on: (name, fn) => {
+      const list = handlers.get(name) || []
+      list.push(fn)
+      handlers.set(name, list)
+      return () => { handlers.set(name, (handlers.get(name) || []).filter((h) => h !== fn)) }
+    },
     effect: (fn) => { cleanups.push(fn()) },
     skills: { snapshot: async () => ({ skills: [{ name: 'known-skill', description: 'a known skill about deploys', invocation: { modelInvocable: true } }], complete: true }) },
     // 静态注入契约：服务直接挂在 ctx 上；settings 缺席时走 config+defaults 回退
@@ -251,10 +294,42 @@ function setupPlugin(config, services) {
     if (deps.includes('webServer')) cb({ webServer: { register: (route) => routes.push(route) } })
   }
   plugin.apply(ctx, config)
-  return {
-    fire: (session, event) => { for (const h of handlers) h(session, event) },
-    infos, warns, cleanups, routes,
+  const fire = (session, event) => {
+    for (const h of handlers.get('session/event') || []) h(session, event)
   }
+  const preStep = async (payload, fallback = { kind: 'enter', messages: [] }) => {
+    const list = handlers.get('agent/pre-step') || []
+    const invoke = (index) => {
+      if (index >= list.length) return Promise.resolve(typeof fallback === 'function' ? fallback() : fallback)
+      return Promise.resolve(list[index](payload, () => invoke(index + 1)))
+    }
+    return invoke(0)
+  }
+  return {
+    fire, preStep, handlers, infos, warns, cleanups, routes,
+  }
+}
+
+async function waitUntil(predicate, timeoutMs = 1500) {
+  const start = Date.now()
+  while (Date.now() - start < timeoutMs) {
+    if (await predicate()) return true
+    await new Promise((r) => setTimeout(r, 20))
+  }
+  return false
+}
+
+function claimUser(id = 'claim-1') {
+  return { id, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: `claim ${id}` }] }
+}
+
+async function preStepMemory(t, session, agent = { session }, id = 'claim-1') {
+  const claimed = [claimUser(id)]
+  const decision = await t.preStep(
+    { agent, messages: claimed, turn: 1, step: 1, signal: new AbortController().signal },
+    () => ({ kind: 'enter', messages: claimed }),
+  )
+  return decision.messages.filter((message) => message.source && message.source.kind === 'hermes-loop:memory')
 }
 
 const completedTurn = { type: 'turn/end', data: { reason: { kind: 'completed' } } }
@@ -289,8 +364,76 @@ async function captureReviewMessages() {
   return messages
 }
 
-test('review followup supplies identified user messages', async () => {
+test('issue #11: review followup supplies explicit user role and identified messages', async () => {
   await captureReviewMessages()
+})
+
+test('issue #10: saneConfigValues unwraps volatile config refs and drops polluted {} placeholders', () => {
+  assert.deepEqual(saneConfigValues({
+    enabled: { get: () => false },
+    mode: { get: () => 'approval' },
+    turnInterval: { get: () => 3 },
+    memoryEnabled: { get: () => false },
+    cooldownMinutes: {},
+    provider: undefined,
+  }, DEFAULTS), { enabled: false, mode: 'approval', turnInterval: 3, memoryEnabled: false })
+
+  const validated = Config({ mode: 'approval', turnInterval: 2, cooldownMinutes: 0, memoryEnabled: false })
+  assert.match(JSON.stringify(validated), /"mode":\{\}/, 'real Config output is volatile refs whose JSON form is {}')
+  const resolved = saneConfigValues(validated, DEFAULTS)
+  assert.equal(resolved.mode, 'approval')
+  assert.equal(resolved.turnInterval, 2)
+  assert.equal(resolved.cooldownMinutes, 0)
+  assert.equal(resolved.memoryEnabled, false)
+  assert.equal(resolved.enabled, true)
+  assert.ok(Object.values(resolved).every((value) => typeof value !== 'object'), 'no volatile refs leak into effective config')
+})
+
+test('issue #10: apply reads resolved volatile profile config instead of running on DEFAULTS', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'hermes-loop-config-ref-'))
+  const oldHome = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  try {
+    const conclusion = JSON.stringify({ action: 'create', skill: 'profile-config-skill', description: 'd', body: 'b' })
+    const resolvedConfig = Config({ mode: 'approval', turnInterval: 2, cooldownMinutes: 0 })
+    assert.match(JSON.stringify(resolvedConfig), /"mode":\{\}/, 'guards against accidentally passing plain values instead of DSH volatile refs')
+    const t = setupPlugin(resolvedConfig, fakeServices('```json\n' + conclusion + '\n```'))
+    const session = { id: 'session-profile-config', header: {}, deriveMessages: () => [{ role: 'user', content: 'hi' }] }
+    t.fire(session, completedTurn)
+    await new Promise((r) => setTimeout(r, 40))
+    let pendingAfterOne = []
+    try { pendingAfterOne = await readdir(join(home, 'hermes-loop', 'pending')) } catch {}
+    assert.equal(pendingAfterOne.length, 0, 'turnInterval=2 must not fire after one turn')
+
+    t.fire(session, completedTurn)
+    const stagedPending = await waitUntil(async () => {
+      try { return (await readdir(join(home, 'hermes-loop', 'pending'))).length === 1 } catch { return false }
+    })
+    assert.ok(stagedPending, 'turnInterval=2 must fire on the second turn')
+    const pending = await readdir(join(home, 'hermes-loop', 'pending'))
+    const staged = JSON.parse(await readFile(join(home, 'hermes-loop', 'pending', pending[0]), 'utf8'))
+    assert.equal(staged.mode, 'approval')
+    let autoCreated = true
+    try { await readFile(join(home, 'skills', 'profile-config-skill', 'SKILL.md'), 'utf8') } catch { autoCreated = false }
+    assert.equal(autoCreated, false, 'mode=approval must stage rather than write')
+
+    const armedReady = await waitUntil(async () => {
+      try { return (await readFile(join(home, 'hermes-loop', 'activity.jsonl'), 'utf8')).includes('"event":"armed"') } catch { return false }
+    })
+    assert.ok(armedReady, 'armed event written')
+    const activity = (await readFile(join(home, 'hermes-loop', 'activity.jsonl'), 'utf8'))
+      .trim().split('\n').map((line) => JSON.parse(line))
+    const armed = activity.find((event) => event.event === 'armed')
+    assert.ok(armed, 'armed event exists')
+    assert.equal(armed.config.mode, 'approval')
+    assert.equal(armed.config.turnInterval, 2)
+    assert.equal(armed.config.cooldownMinutes, 0)
+    assert.ok(Object.values(armed.config).every((value) => value === null || typeof value !== 'object'), 'armed config has no placeholder objects')
+  } finally {
+    if (oldHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = oldHome
+    await rm(home, { recursive: true, force: true })
+  }
 })
 
 test('real host appends and replays review and notice messages', { skip: hostSessionModule ? false : 'set DSH_SESSION_MODULE to the built host session module' }, async () => {
@@ -309,6 +452,20 @@ test('real host appends and replays review and notice messages', { skip: hostSes
   const oldHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
   try {
+    await mkdir(join(home, 'memory'), { recursive: true })
+    await writeFile(join(home, 'memory', 'MEMORY.md'), '# MEMORY\n\n§ host memory contract\n')
+    const memoryPlugin = setupPlugin({ turnInterval: 999 }, fakeServices('```json\n{"action":"nothing"}\n```'))
+    const memorySession = { id: 'host-memory', header: {}, snapshotEvents: () => [] }
+    const memoryClaim = claimUser('host-memory')
+    const memoryDecision = await memoryPlugin.preStep(
+      { agent: { session: memorySession }, messages: [memoryClaim], turn: 1, step: 1, signal: new AbortController().signal },
+      () => ({ kind: 'enter', messages: [memoryClaim] }),
+    )
+    const memoryMessage = memoryDecision.messages.find((message) => message.source && message.source.kind === 'hermes-loop:memory')
+    assert.ok(memoryMessage, 'host contract sees the memory pre-step message')
+    const memoryReplay = replaySession('memory-replay', [{ type: 'user/message', seq: 0, time: 1, surfaceOp: 'append', data: memoryMessage }])
+    assert.deepEqual(memoryReplay.snapshotEvents()[0].data, memoryMessage)
+
     const host = canCreateSession
       ? hostModule.Session.create(hostModule.SessionId('notice-host'), [])
       : (() => {
@@ -1449,6 +1606,33 @@ test('memory scan rejects invisible unicode, control chars and credential patter
   assert.equal(scanMemoryEntry('password=hunter2'), 'credential-pattern')
 })
 
+test('issue #12: memory scan catches Chinese passphrases, JWTs and bearer tokens without false positives', () => {
+  for (const text of [
+    '密码是 abc12345',
+    '口令 hunter2',
+    '密码: hunter2',
+    '密码：hunter2',
+    '密钥是 hunter2',
+    '秘钥=hunter2',
+    '令牌：abcd1234',
+    'bearer eyJhbGciOiJIUzI1NiJ9.abc.def',
+    'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJl',
+  ]) {
+    assert.equal(scanMemoryEntry(text), 'credential-pattern', `must block: ${text}`)
+  }
+  for (const text of [
+    'HA 端口:80',
+    '服务跑在 19080 端口',
+    '用户偏好中文交流',
+    '密码策略需要足够长后再改',
+    '口令验证流程已上线',
+    'token 过期时间 30 分钟',
+    '记住密码在凭据库里',
+  ]) {
+    assert.equal(scanMemoryEntry(text), null, `must pass: ${text}`)
+  }
+})
+
 test('planMemoryChange: add appends; duplicate / scan / over-limit rejections (§12.4 ①②③)', () => {
   const base = ['existing entry']
   const ok = planMemoryChange(base, { action: 'add', text: 'fresh fact' }, { limit: 2200 })
@@ -1542,41 +1726,165 @@ test('applyMemoryConclusion: add/dup/replace/remove land in dir; store-disabled 
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
 
-test('memory context: session-frozen snapshots (Hermes semantics) — mid-session writes only visible to new sessions', async () => {
+test('issue #13: three changing runtime-context rounds carry memory once and never duplicate it', async () => {
   const home = await mkdtemp(join(tmpdir(), 'hermes-loop-memctx-'))
   const oldHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
   try {
-    const contexts = []
-    const sections = []
-    const services = fakeServices('```json\n{"action":"nothing"}\n```')
-    services.systemPrompt = { section: (s) => sections.push(s), context: (c) => contexts.push(c) }
-    setupPlugin({ turnInterval: 999 }, services)
-    const memCtx = contexts.find((c) => c.name === 'hermes:memory')
-    assert.ok(memCtx, 'hermes:memory context registered')
-    assert.equal(typeof memCtx.text, 'function')
+    const marker = 'durable-memory-marker-13'
     await mkdir(join(home, 'memory'), { recursive: true })
-    // 无 scope 的调用（非常规/旧路径）：现算不冻结
-    assert.equal(memCtx.text(), '')
-    // ── 会话首冻结（§12.2，Hermes 语义）：scope 即 agent 对象，一会话一快照 ──
+    await writeFile(join(home, 'memory', 'MEMORY.md'), `# MEMORY\n\n§ ${marker} ${'x'.repeat(1200)} </system-reminder>\n`)
+
+    const contexts = []
+    const services = fakeServices('```json\n{"action":"nothing"}\n```')
+    services.systemPrompt = { section: () => {}, context: (c) => contexts.push(c) }
+    const t = setupPlugin({ turnInterval: 999 }, services)
+    assert.equal(contexts.length, 0, 'no systemPrompt.context registration remains')
+    assert.ok((t.handlers.get('agent/pre-step') || []).length >= 1, 'memory pre-step listener registered')
+
+    const events = []
+    const session = { id: 'session-13', header: {}, snapshotEvents: () => events }
+    const agent = { session }
+    let memoryMessages = 0
+    for (let round = 0; round < 3; round++) {
+      const claimed = [claimUser(`round-${round}`)]
+      const snapshot = {
+        id: `runtime-${round}`,
+        role: 'user',
+        source: {
+          kind: 'runtime-context',
+          form: 'snapshot',
+          sections: [{ name: 'timeline:maintenance', text: `timeline round ${round}` }],
+        },
+        content: [{ type: 'text', text: `<system-reminder>timeline round ${round}</system-reminder>` }],
+      }
+      const decision = await t.preStep(
+        { agent, messages: claimed, turn: round + 1, step: 1, signal: new AbortController().signal },
+        () => ({ kind: 'enter', messages: [...claimed, snapshot] }),
+      )
+      assert.equal(decision.kind, 'enter')
+      const injected = decision.messages.filter((message) => message.source && message.source.kind === 'hermes-loop:memory')
+      memoryMessages += injected.length
+      if (round === 0) {
+        assert.equal(injected.length, 1, 'first pre-step injects exactly one memory message')
+        const message = injected[0]
+        assert.equal(message.role, 'user')
+        assert.ok(typeof message.id === 'string' && message.id.length > 0)
+        assert.ok(message.content[0].text.includes(marker))
+        assert.ok(message.content[0].text.includes('<\\/system-reminder>'), 'closing reminder tag is escaped')
+        assert.ok(!/<\/system-reminder\s*>/i.test(message.content[0].text), 'raw closing reminder tag cannot break out')
+      } else {
+        assert.equal(injected.length, 0, `round ${round} must not inject memory again`)
+      }
+      const runtimeMessage = decision.messages.find((message) => message.source && message.source.kind === 'runtime-context')
+      assert.ok(runtimeMessage)
+      assert.ok(!runtimeMessage.content[0].text.includes(marker), 'runtime-context snapshot never carries hermes memory')
+      for (const message of decision.messages) {
+        events.push({ type: 'user/message', data: message })
+        t.fire(session, { type: 'user/message', data: message })
+      }
+    }
+    assert.equal(memoryMessages, 1, 'three rounds produce one memory message total')
+    const allText = events
+      .filter((event) => event.type === 'user/message')
+      .map((event) => event.data.content.map((block) => block.text || '').join(''))
+      .join('\n')
+    assert.equal(allText.match(new RegExp(marker, 'g')).length, 1, 'memory text appears once across the full session history')
+  } finally {
+    if (oldHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = oldHome
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('issue #13: legacy runtime-context sessions do not receive a duplicate memory message', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'hermes-loop-legacy-mem-'))
+  const oldHome = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  try {
+    await mkdir(join(home, 'memory'), { recursive: true })
+    await writeFile(join(home, 'memory', 'MEMORY.md'), '# MEMORY\n\n§ newer fact\n')
+    const t = setupPlugin({ turnInterval: 999 }, fakeServices('```json\n{"action":"nothing"}\n```'))
+    const legacy = {
+      id: 'legacy-runtime',
+      role: 'user',
+      source: {
+        kind: 'runtime-context',
+        form: 'snapshot',
+        sections: [{ name: 'hermes:memory', text: '# 长期记忆\n§ old fact' }],
+      },
+      content: [{ type: 'text', text: '# 长期记忆\n§ old fact' }],
+    }
+    const session = {
+      id: 'legacy-session',
+      header: {},
+      snapshotEvents: () => [{ type: 'user/message', data: legacy }],
+    }
+    const injected = await preStepMemory(t, session, { session }, 'legacy-claim')
+    assert.equal(injected.length, 0, 'legacy hermes:memory snapshot suppresses new injection')
+
+    const resumed = {
+      id: 'resumed-session',
+      header: {},
+      snapshotEvents: () => [{
+        type: 'user/message',
+        data: {
+          id: 'existing-memory',
+          role: 'user',
+          source: { kind: 'hermes-loop:memory' },
+          content: [{ type: 'text', text: '# MEMORY\n§ old fact' }],
+        },
+      }],
+    }
+    const resumedInjected = await preStepMemory(t, resumed, { session: resumed }, 'resume-claim')
+    assert.equal(resumedInjected.length, 0, 'a resumed session with the injected memory message does not get another one')
+  } finally {
+    if (oldHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = oldHome
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('issue #13: memory pre-step injection is session-frozen and empty snapshots stay empty', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'hermes-loop-memfreeze-'))
+  const oldHome = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  try {
+    await mkdir(join(home, 'memory'), { recursive: true })
     await writeFile(join(home, 'memory', 'MEMORY.md'), '# MEMORY\n\n§ durable fact\n')
-    const scopeA = { tag: 'session-A' }
-    assert.match(memCtx.text({ scope: scopeA }), /§ durable fact/)
-    // 会话中途写入：scopeA 冻结在开局快照，看不到新条目
+    const t = setupPlugin({ turnInterval: 999 }, fakeServices('```json\n{"action":"nothing"}\n```'))
+
+    const eventsA = []
+    const sessionA = { id: 'session-A', header: {}, snapshotEvents: () => eventsA }
+    const agentA = { session: sessionA }
+    const first = await preStepMemory(t, sessionA, agentA, 'a-1')
+    assert.equal(first.length, 1)
+    assert.match(first[0].content[0].text, /§ durable fact/)
+    for (const message of first) {
+      eventsA.push({ type: 'user/message', data: message })
+      t.fire(sessionA, { type: 'user/message', data: message })
+    }
+
     await writeFile(join(home, 'memory', 'MEMORY.md'), '# MEMORY\n\n§ durable fact\n§ second fact\n')
-    assert.doesNotMatch(memCtx.text({ scope: scopeA }), /second fact/, 'frozen snapshot ignores mid-session writes')
-    // 下个会话（新 scope）读到的才是新内容
-    assert.match(memCtx.text({ scope: { tag: 'session-B' } }), /§ second fact/)
-    // 空快照同样冻结：开局空库的会话不会因中途写入突然出现记忆
-    const scopeC = { tag: 'session-C' }
+    const second = await preStepMemory(t, sessionA, agentA, 'a-2')
+    assert.equal(second.length, 0, 'frozen session ignores mid-session writes and never re-injects')
+
+    const sessionB = { id: 'session-B', header: {}, snapshotEvents: () => [] }
+    const nextSession = await preStepMemory(t, sessionB, { session: sessionB }, 'b-1')
+    assert.equal(nextSession.length, 1)
+    assert.match(nextSession[0].content[0].text, /§ second fact/)
+
     await rm(join(home, 'memory', 'MEMORY.md'))
-    assert.equal(memCtx.text({ scope: scopeC }), '')
+    const sessionC = { id: 'session-C', header: {}, snapshotEvents: () => [] }
+    const agentC = { session: sessionC }
+    assert.equal((await preStepMemory(t, sessionC, agentC, 'c-1')).length, 0)
     await writeFile(join(home, 'memory', 'MEMORY.md'), '# MEMORY\n\n§ late fact\n')
-    assert.equal(memCtx.text({ scope: scopeC }), '', 'empty snapshot stays frozen for the whole session')
-    // 读盘故障（EISDIR）：该会话以空快照冻结，绝不抛
+    assert.equal((await preStepMemory(t, sessionC, agentC, 'c-2')).length, 0, 'empty snapshot stays frozen for the whole session')
+
     await rm(join(home, 'memory', 'MEMORY.md'))
     await mkdir(join(home, 'memory', 'MEMORY.md'))
-    assert.equal(memCtx.text({ scope: { tag: 'session-D' } }), '')
+    const sessionD = { id: 'session-D', header: {}, snapshotEvents: () => [] }
+    assert.equal((await preStepMemory(t, sessionD, { session: sessionD }, 'd-1')).length, 0, 'read failure serves empty and never throws')
   } finally {
     if (oldHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = oldHome
@@ -1996,7 +2304,7 @@ test('memory e2e: approval 模式暂存 scope:project 结论时 memoryDir 记工
   }
 })
 
-test('memory context 工作区层注入（§13）：会话首冻结按 cwd 拼接两层；无 cwd/开关关则无工作区层', async () => {
+test('issue #13: workspace memory pre-step injection composes layers by cwd and freezes per session', async () => {
   const home = await mkdtemp(join(tmpdir(), 'hermes-loop-wsctx-'))
   const oldHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -2004,36 +2312,50 @@ test('memory context 工作区层注入（§13）：会话首冻结按 cwd 拼�
     const contexts = []
     const services = fakeServices('```json\n{"action":"nothing"}\n```')
     services.systemPrompt = { section: () => {}, context: (c) => contexts.push(c) }
-    setupPlugin({ turnInterval: 999 }, services)
-    const memCtx = contexts.find((c) => c.name === 'hermes:memory')
+    const t = setupPlugin({ turnInterval: 999 }, services)
+    assert.equal(contexts.length, 0, 'no runtime-context hermes:memory registration')
     const cwd = '/tmp/proj-alpha'
     await mkdir(join(home, 'memory', 'workspaces', workspaceSlug(cwd)), { recursive: true })
     await writeFile(join(home, 'memory', 'MEMORY.md'), '# MEMORY\n\n§ global fact\n')
     await writeFile(join(home, 'memory', 'workspaces', workspaceSlug(cwd), 'MEMORY.md'),
       `# MEMORY\n${workspaceCwdHeader(cwd)}\n\n§ alpha-specific fact\n`)
-    const scopeA = { session: { header: { cwd } } }
-    const snap = memCtx.text({ scope: scopeA })
-    assert.match(snap, /§ global fact/)
-    assert.match(snap, /MEMORY · 工作区（\/tmp\/proj-alpha）/)
-    assert.match(snap, /§ alpha-specific fact/)
-    // 冻结：中途改工作区文件对当前会话不可见
+
+    const eventsA = []
+    const sessionA = { id: 'ws-alpha', header: { cwd }, snapshotEvents: () => eventsA }
+    const agentA = { session: sessionA }
+    const first = await preStepMemory(t, sessionA, agentA, 'a-1')
+    assert.equal(first.length, 1)
+    assert.match(first[0].content[0].text, /§ global fact/)
+    assert.match(first[0].content[0].text, /MEMORY · 工作区（\/tmp\/proj-alpha）/)
+    assert.match(first[0].content[0].text, /§ alpha-specific fact/)
+    for (const message of first) {
+      eventsA.push({ type: 'user/message', data: message })
+      t.fire(sessionA, { type: 'user/message', data: message })
+    }
+
     await writeFile(join(home, 'memory', 'workspaces', workspaceSlug(cwd), 'MEMORY.md'), '# MEMORY\n\n§ mid-session ws fact\n')
-    assert.doesNotMatch(memCtx.text({ scope: scopeA }), /mid-session ws fact/)
-    // 另一个 cwd 的会话：看到自己的工作区层，看不到 alpha 的
+    assert.equal((await preStepMemory(t, sessionA, agentA, 'a-2')).length, 0, 'frozen session ignores mid-session workspace writes')
+
     const cwdB = '/tmp/proj-beta'
-    const snapB = memCtx.text({ scope: { session: { header: { cwd: cwdB } } } })
-    assert.match(snapB, /§ global fact/)
-    assert.doesNotMatch(snapB, /alpha-specific fact/)
-    // 无 cwd 的会话：纯全局层
-    const snapNone = memCtx.text({ scope: { session: { header: {} } } })
-    assert.match(snapNone, /§ global fact/)
-    assert.doesNotMatch(snapNone, /工作区/)
-    // 工作区库读盘故障（EISDIR）：该层按空渲染，全局层不受影响，绝不抛
+    const sessionB = { id: 'ws-beta', header: { cwd: cwdB }, snapshotEvents: () => [] }
+    const nextSession = await preStepMemory(t, sessionB, { session: sessionB }, 'b-1')
+    assert.equal(nextSession.length, 1)
+    assert.match(nextSession[0].content[0].text, /§ global fact/)
+    assert.doesNotMatch(nextSession[0].content[0].text, /alpha-specific fact/)
+
+    const sessionNone = { id: 'ws-none', header: {}, snapshotEvents: () => [] }
+    const noCwd = await preStepMemory(t, sessionNone, { session: sessionNone }, 'none-1')
+    assert.equal(noCwd.length, 1)
+    assert.match(noCwd[0].content[0].text, /§ global fact/)
+    assert.doesNotMatch(noCwd[0].content[0].text, /工作区/)
+
     await rm(join(home, 'memory', 'workspaces', workspaceSlug(cwd), 'MEMORY.md'))
     await mkdir(join(home, 'memory', 'workspaces', workspaceSlug(cwd), 'MEMORY.md'))
-    const snapBroken = memCtx.text({ scope: { session: { header: { cwd } } } })
-    assert.match(snapBroken, /§ global fact/)
-    assert.doesNotMatch(snapBroken, /工作区（/)
+    const sessionBroken = { id: 'ws-broken', header: { cwd }, snapshotEvents: () => [] }
+    const broken = await preStepMemory(t, sessionBroken, { session: sessionBroken }, 'broken-1')
+    assert.equal(broken.length, 1)
+    assert.match(broken[0].content[0].text, /§ global fact/)
+    assert.doesNotMatch(broken[0].content[0].text, /工作区（/)
   } finally {
     if (oldHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = oldHome
@@ -2041,7 +2363,7 @@ test('memory context 工作区层注入（§13）：会话首冻结按 cwd 拼�
   }
 })
 
-test('memory context 工作区层：memoryEnabled=false 时全局 MEMORY 与工作区层一起关闭', async () => {
+test('issue #13: memoryEnabled=false disables global and workspace layers while USER still injects', async () => {
   const home = await mkdtemp(join(tmpdir(), 'hermes-loop-wsoff-'))
   const oldHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -2050,15 +2372,22 @@ test('memory context 工作区层：memoryEnabled=false 时全局 MEMORY 与工�
     await mkdir(join(home, 'memory', 'workspaces', workspaceSlug(cwd)), { recursive: true })
     await writeFile(join(home, 'memory', 'MEMORY.md'), '# MEMORY\n\n§ global off fact\n')
     await writeFile(join(home, 'memory', 'workspaces', workspaceSlug(cwd), 'MEMORY.md'), '# MEMORY\n\n§ ws off fact\n')
-    const contexts = []
-    const services = fakeServices('```json\n{"action":"nothing"}\n```')
-    services.systemPrompt = { section: () => {}, context: (c) => contexts.push(c) }
-    setupPlugin({ turnInterval: 999, memoryEnabled: false }, services)
-    const memCtx = contexts.find((c) => c.name === 'hermes:memory')
-    const snap = memCtx.text({ scope: { session: { header: { cwd } } } })
-    assert.doesNotMatch(snap, /global off fact/)
-    assert.doesNotMatch(snap, /ws off fact/)
-    assert.doesNotMatch(snap, /工作区/)
+    await writeFile(join(home, 'memory', 'USER.md'), '# USER\n\n§ user preference still on\n')
+
+    const userOnly = setupPlugin({ turnInterval: 999, memoryEnabled: false },
+      fakeServices('```json\n{"action":"nothing"}\n```'))
+    const sessionA = { id: 'ws-off-user', header: { cwd }, snapshotEvents: () => [] }
+    const userMsg = await preStepMemory(userOnly, sessionA, { session: sessionA }, 'user-only')
+    assert.equal(userMsg.length, 1)
+    assert.match(userMsg[0].content[0].text, /§ user preference still on/)
+    assert.doesNotMatch(userMsg[0].content[0].text, /global off fact/)
+    assert.doesNotMatch(userMsg[0].content[0].text, /ws off fact/)
+    assert.doesNotMatch(userMsg[0].content[0].text, /工作区/)
+
+    const allOff = setupPlugin({ turnInterval: 999, memoryEnabled: false, userProfileEnabled: false },
+      fakeServices('```json\n{"action":"nothing"}\n```'))
+    const sessionB = { id: 'ws-off-all', header: { cwd }, snapshotEvents: () => [] }
+    assert.equal((await preStepMemory(allOff, sessionB, { session: sessionB }, 'all-off')).length, 0)
   } finally {
     if (oldHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = oldHome
