@@ -1074,7 +1074,9 @@ test('issue #17: all notifySourceSession paths emit v4-valid plugin:hermes-loop 
         append: (type, data) => notices.push({ type, data }),
       }
       t.fire(session, completedTurn)
-      await new Promise((r) => setTimeout(r, 120))
+      // Every path here must append exactly one notice. Wait for the append
+      // instead of a fixed delay so slow CI disks cannot make this flaky.
+      await waitUntil(() => notices.length > 0, 1500)
       return notices
     } finally {
       if (oldHome === undefined) delete process.env.DSH_HOME
