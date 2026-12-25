@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { createRequire } from 'node:module'
+import { assertReleasedV4Relationships } from '@deepseek-ai/dsh-session-format-v3-to-v4'
 
 // 测试全程把 DSH_HOME 指向临时目录：插件的 activity.jsonl 审计日志与全局
 // skill 目录都按 $DSH_HOME 解析，否则会污染真实 ~/.dsh。
@@ -19,7 +20,47 @@ const {
   reasonKind, contentToText, renderTranscript, rankSuspects, parseConclusion,
   sha256, buildSkillMd, mergeFrontmatter, applyConclusion, descriptionOf, stripFrontmatter, DEFAULTS,
   saneConfigValues, Config,
+  NOTICE_SOURCE_KIND, MEMORY_MESSAGE_KIND, isValidV4SourceKind,
 } = plugin.__internals
+
+const V4_KNOWN_EVENT_TYPES = new Set(['user/message'])
+
+/** Run the host's real v4 relationship/source validation over one user/message event. */
+function assertV4ValidUserMessage(data) {
+  assertReleasedV4Relationships({
+    header: { id: 'notice-v4-check', sessionFormatVersion: 4, createdAt: 1 },
+    inheritedEventCount: 0,
+    events: [{ type: 'user/message', seq: 4, time: 1, surfaceOp: 'append', data }],
+  }, V4_KNOWN_EVENT_TYPES)
+}
+
+// ── v4 source admission (issue #17) ─────────────────────────────────────
+
+test('issue #17: isValidV4SourceKind matches v4 admission (nonempty string, never plugin)', () => {
+  assert.equal(isValidV4SourceKind(NOTICE_SOURCE_KIND), true)
+  assert.equal(isValidV4SourceKind(MEMORY_MESSAGE_KIND), true)
+  assert.equal(isValidV4SourceKind('plugin:hermes-loop'), true)
+  assert.equal(isValidV4SourceKind('user'), true)
+  assert.equal(isValidV4SourceKind('plugin'), false)
+  assert.equal(isValidV4SourceKind(''), false)
+  assert.equal(isValidV4SourceKind(undefined), false)
+  assert.equal(isValidV4SourceKind(42), false)
+})
+
+test('issue #17: the test v4 validator rejects the retired plugin literal (mutation guard)', () => {
+  assert.doesNotThrow(() => assertV4ValidUserMessage({
+    id: 'notice-ok',
+    role: 'user',
+    content: [{ type: 'text', text: 'hi' }],
+    source: { kind: 'plugin:hermes-loop', plugin: 'hermes-loop', form: 'notice', summary: 'hi' },
+  }))
+  assert.throws(() => assertV4ValidUserMessage({
+    id: 'notice-bad',
+    role: 'user',
+    content: [{ type: 'text', text: 'hi' }],
+    source: { kind: 'plugin', plugin: 'hermes-loop', form: 'notice', summary: 'hi' },
+  }), /format v4 message requires a producer-owned source kind/)
+})
 
 // ── reasonKind ──────────────────────────────────────────────────────────
 
@@ -463,6 +504,9 @@ test('real host appends and replays review and notice messages', { skip: hostSes
     )
     const memoryMessage = memoryDecision.messages.find((message) => message.source && message.source.kind === 'hermes-loop:memory')
     assert.ok(memoryMessage, 'host contract sees the memory pre-step message')
+    assert.equal(memoryMessage.source.kind, MEMORY_MESSAGE_KIND)
+    assert.equal(isValidV4SourceKind(memoryMessage.source.kind), true)
+    assertV4ValidUserMessage(memoryMessage)
     const memoryReplay = replaySession('memory-replay', [{ type: 'user/message', seq: 0, time: 1, surfaceOp: 'append', data: memoryMessage }])
     assert.deepEqual(memoryReplay.snapshotEvents()[0].data, memoryMessage)
 
@@ -488,6 +532,7 @@ test('real host appends and replays review and notice messages', { skip: hostSes
     assert.equal(notice.surfaceOp, 'append')
     assert.equal(notice.data.role, 'user')
     assert.ok(notice.data.id)
+    assert.equal(notice.data.source.kind, 'plugin:hermes-loop')
     assert.equal(notice.data.source.plugin, 'hermes-loop')
     const replay = replaySession('notice-replay', host.snapshotEvents())
     assert.deepEqual(replay.snapshotEvents().find((event) => event.type === 'user/message').data, notice.data)
@@ -986,11 +1031,14 @@ test('write outcomes echo a plugin-notice user/message into the source session',
     assert.ok(notices[0].data.id.length > 0)
     assert.equal(notices[0].data.role, 'user')
     assert.deepEqual(notices[0].options, { surfaceOp: 'append' })
-    assert.equal(notices[0].data.source.kind, 'plugin')
+    assert.equal(notices[0].data.source.kind, 'plugin:hermes-loop')
+    assert.equal(notices[0].data.source.kind, NOTICE_SOURCE_KIND)
+    assert.equal(isValidV4SourceKind(notices[0].data.source.kind), true)
     assert.equal(notices[0].data.source.plugin, 'hermes-loop')
     assert.equal(notices[0].data.source.form, 'notice')
     assert.match(notices[0].data.source.summary, /echo-skill/)
     assert.match(notices[0].data.source.summary, /值得存/)
+    assertV4ValidUserMessage(notices[0].data)
     // append 抛错不影响写入流程
     const sessionBroken = {
       id: 'session-echo-broken',
@@ -1007,6 +1055,92 @@ test('write outcomes echo a plugin-notice user/message into the source session',
     else process.env.DSH_HOME = oldHome
     await rm(home, { recursive: true, force: true })
   }
+})
+
+test('issue #17: all notifySourceSession paths emit v4-valid plugin:hermes-loop notices', async () => {
+  async function captureNotices(config, conclusion, prepare) {
+    const home = await mkdtemp(join(tmpdir(), 'hermes-loop-notice-paths-'))
+    const oldHome = process.env.DSH_HOME
+    process.env.DSH_HOME = home
+    try {
+      if (prepare !== undefined) await prepare(home)
+      const notices = []
+      const services = fakeServices('```json\n' + JSON.stringify(conclusion) + '\n```')
+      const t = setupPlugin(config, services)
+      const session = {
+        id: 'session-notice-path',
+        header: {},
+        deriveMessages: () => [{ role: 'user', content: 'hi' }],
+        append: (type, data) => notices.push({ type, data }),
+      }
+      t.fire(session, completedTurn)
+      // Every path here must append exactly one notice. Wait for the append
+      // instead of a fixed delay so slow CI disks cannot make this flaky.
+      await waitUntil(() => notices.length > 0, 1500)
+      return notices
+    } finally {
+      if (oldHome === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = oldHome
+      for (let attempt = 0; ; attempt++) {
+        try { await rm(home, { recursive: true, force: true }); break }
+        catch (e) { if (e.code !== 'ENOTEMPTY' || attempt >= 4) throw e; await new Promise((r) => setTimeout(r, 25)) }
+      }
+    }
+  }
+
+  const assertNotice = (notices, label) => {
+    assert.equal(notices.length, 1, `${label}: exactly one notice`)
+    const notice = notices[0]
+    assert.equal(notice.type, 'user/message')
+    assert.equal(notice.data.role, 'user')
+    assert.equal(notice.data.source.kind, 'plugin:hermes-loop')
+    assert.equal(isValidV4SourceKind(notice.data.source.kind), true)
+    assert.equal(notice.data.source.plugin, 'hermes-loop')
+    assert.equal(notice.data.source.form, 'notice')
+    assert.equal(typeof notice.data.source.summary, 'string')
+    assert.ok(notice.data.source.summary.length > 0)
+    assertV4ValidUserMessage(notice.data)
+    return notice
+  }
+
+  // 1. approval 暂存
+  const staged = await captureNotices(
+    { turnInterval: 1, cooldownMinutes: 0, mode: 'approval' },
+    { action: 'create', skill: 'approval-skill', description: 'd', body: 'b' })
+  assert.match(assertNotice(staged, 'approval').data.source.summary, /已暂存待确认/)
+
+  // 2. 技能新建
+  const created = await captureNotices(
+    { turnInterval: 1, cooldownMinutes: 0, mode: 'auto' },
+    { action: 'create', skill: 'new-skill', description: 'd', body: 'b' })
+  assert.match(assertNotice(created, 'create').data.source.summary, /已新建技能/)
+
+  // 3. 技能修补
+  const original = '---\nname: "patch-skill"\ndescription: "orig"\n---\n\nbody v1\n'
+  const patched = await captureNotices(
+    { turnInterval: 1, cooldownMinutes: 0, mode: 'auto' },
+    { action: 'patch', skill: 'patch-skill', body: 'body v2', baseHash: sha256(original), baseDescription: 'orig' },
+    async (home) => {
+      await mkdir(join(home, 'skills', 'patch-skill'), { recursive: true })
+      await writeFile(join(home, 'skills', 'patch-skill', 'SKILL.md'), original)
+    })
+  assert.match(assertNotice(patched, 'patch').data.source.summary, /已修补技能/)
+
+  // 4. 守卫拒绝（create 撞已有技能 → create-conflict）
+  const conflict = await captureNotices(
+    { turnInterval: 1, cooldownMinutes: 0, mode: 'auto' },
+    { action: 'create', skill: 'existing-skill', description: 'd', body: 'b' },
+    async (home) => {
+      await mkdir(join(home, 'skills', 'existing-skill'), { recursive: true })
+      await writeFile(join(home, 'skills', 'existing-skill', 'SKILL.md'), original)
+    })
+  assert.match(assertNotice(conflict, 'guard-reject').data.source.summary, /被守卫拒绝/)
+
+  // 5. 记忆写入
+  const memory = await captureNotices(
+    { turnInterval: 1, cooldownMinutes: 0, mode: 'auto' },
+    { action: 'nothing', memory: { action: 'add', store: 'user', text: 'user prefers terse answers' } })
+  assert.match(assertNotice(memory, 'memory').data.source.summary, /记忆/)
 })
 
 // ── manual review-now route ────────────────────────────────────────────
@@ -1394,8 +1528,8 @@ test('signal: correction words only count real user input, not plugin notices', 
   const { services, counter } = countingServices()
   const t = setupPlugin({ turnInterval: 999, toolCallInterval: 999, cooldownMinutes: 0, mode: 'log-only' }, services)
   const session = { id: 'session-sig-word', header: {}, deriveMessages: () => [] }
-  // 我们自己的回显（kind=plugin）和目录注入（kind=skill-catalog）绝不算用户纠正
-  t.fire(session, { type: 'user/message', data: { content: [{ type: 'text', text: '这个结果不对吧' }], source: { kind: 'plugin' } } })
+  // 我们自己的回显（kind=plugin:hermes-loop）和目录注入（kind=skill-catalog）绝不算用户纠正
+  t.fire(session, { type: 'user/message', data: { content: [{ type: 'text', text: '这个结果不对吧' }], source: { kind: 'plugin:hermes-loop', plugin: 'hermes-loop', form: 'notice' } } })
   t.fire(session, { type: 'user/message', data: { content: [{ type: 'text', text: '不对' }], source: { kind: 'skill-catalog', entries: [] } } })
   t.fire(session, completedTurn)
   await new Promise((r) => setTimeout(r, 50))
@@ -1769,6 +1903,9 @@ test('issue #13: three changing runtime-context rounds carry memory once and nev
         assert.equal(injected.length, 1, 'first pre-step injects exactly one memory message')
         const message = injected[0]
         assert.equal(message.role, 'user')
+        assert.equal(message.source.kind, MEMORY_MESSAGE_KIND)
+        assert.equal(isValidV4SourceKind(message.source.kind), true)
+        assertV4ValidUserMessage(message)
         assert.ok(typeof message.id === 'string' && message.id.length > 0)
         assert.ok(message.content[0].text.includes(marker))
         assert.ok(message.content[0].text.includes('<\\/system-reminder>'), 'closing reminder tag is escaped')
