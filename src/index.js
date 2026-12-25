@@ -309,6 +309,19 @@ function scopeCwd(scope) {
 
 // ── Pure helpers (unit-tested via __internals) ──────────────────────────
 
+// ── Message source kinds (issue #17) ────────────────────────────────────
+// DSH 0.3.0 会话格式 v4 的持久化校验（dsh-session-format-v3-to-v4
+// message-sources.ts）要求 source.kind 是非空字符串且不是 v3 废弃字面量
+// 'plugin'；v3→v4 迁移把旧 plugin 包装映射为 `plugin:<plugin>`。会话层
+// append 只校验非空，两层松紧不一致时非法事件能进内存、写盘才抛
+// SessionFormatError，之后每轮都在这条事件上重新校验失败，把来源会话锁死。
+const NOTICE_SOURCE_KIND = 'plugin:hermes-loop'
+const MEMORY_MESSAGE_KIND = 'hermes-loop:memory'
+/** 与 v4 持久化层同口径：非空字符串，且不是废弃字面量 'plugin'。 */
+function isValidV4SourceKind(kind) {
+  return typeof kind === 'string' && kind.length > 0 && kind !== 'plugin'
+}
+
 /** `turn/end` reason arrives as `{kind: 'completed'}`; tolerate a bare string. */
 function reasonKind(reason) {
   if (reason === null || reason === undefined) return undefined
@@ -1232,6 +1245,7 @@ module.exports = {
     applyMemoryConclusion, renderMemoryContext, renderReviewMemoryBlock,
     workspaceSlug, workspaceMemoryDir, workspaceCwdHeader, workspaceCwdOf, scopeCwd,
     resolveRequestRejection,
+    NOTICE_SOURCE_KIND, MEMORY_MESSAGE_KIND, isValidV4SourceKind,
     // Locale surface, exported for the parity tests.
     reviewPrompt, readLocalePreference, languageOf, LOCALE_SETTINGS_NS, DEFAULT_LANGUAGE,
     LANGUAGE_RETRIES, createLanguageResolver, countLabel,
@@ -1382,7 +1396,6 @@ module.exports = {
       }
     }
     if (ctx.on && typeof ctx.on === 'function') {
-      const MEMORY_MESSAGE_KIND = 'hermes-loop:memory'
       const isMemorySnapshot = (source) => {
         if (source === null || typeof source !== 'object') return false
         if (source.kind === MEMORY_MESSAGE_KIND) return true
@@ -1416,6 +1429,11 @@ module.exports = {
           }
           const lang = language()
           if (agent && typeof agent === 'object') memoryLang.set(agent, lang)
+          if (!isValidV4SourceKind(MEMORY_MESSAGE_KIND)) {
+            memoryDone.add(session)
+            ctx.logger.warn(`hermes-loop: memory pre-step skipped: invalid v4 source kind ${JSON.stringify(MEMORY_MESSAGE_KIND)}`)
+            return decision
+          }
           const cwd = scopeCwd(agent)
           const text = renderMemorySafe(lang, cwd)
           if (!text) {
@@ -1867,19 +1885,27 @@ module.exports = {
     }
 
     // ── 结论回显到来源会话（design §9 v0.2）──
-    // session.append('user/message') + plugin source + form:'notice' —— 与
+    // session.append('user/message') + producer-owned source + form:'notice' —— 与
     // "上下文已压缩"同款的单行折叠通知：模型下一 turn 可见，界面显示为一行摘要。
     // 回显失败绝不影响写入结果（best-effort）。
     const notifySourceSession = (session, summary) => {
       if (!session || typeof session.append !== 'function') return
       try {
+        const source = { kind: NOTICE_SOURCE_KIND, plugin: 'hermes-loop', form: 'notice', summary }
+        // issue #17：先按 v4 持久化层同口径预检 source.kind 再 append。宿主 append
+        // 只查非空，非法 source 一旦进内存，后续每轮持久化校验都会失败并锁死会话；
+        // 宁可丢掉一条回显，也不让一条通知把来源会话卡死。
+        if (!isValidV4SourceKind(source.kind)) {
+          ctx.logger.warn(`hermes-loop: source-session notice skipped: invalid v4 source kind ${JSON.stringify(source.kind)}`)
+          return
+        }
         // append 是异步的（dsh Session.append 返回 promise）：会话句柄已关闭时
         // reject 会走进程级 unhandledRejection——issue #7 的同款致命路径，必须挂住
         const appended = session.append('user/message', {
           id: randomUUID(),
           role: 'user',
           content: [{ type: 'text', text: summary }],
-          source: { kind: 'plugin', plugin: 'hermes-loop', form: 'notice', summary },
+          source,
         }, { surfaceOp: 'append' })
         if (appended && typeof appended.catch === 'function') {
           appended.catch((e) => ctx.logger.warn(`hermes-loop: source-session notice: ${e && e.message}`))

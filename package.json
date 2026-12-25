@@ -37,6 +37,7 @@
     "@deepseek-ai/schemastery": "^3.18.4"
   },
   "devDependencies": {
+    "@deepseek-ai/dsh-session-format-v3-to-v4": "0.3.0-rc.4",
     "@weibaohui/hermes-loop": "0.1.16"
   },
   "dsh": {
